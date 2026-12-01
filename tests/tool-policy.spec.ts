@@ -40,6 +40,7 @@ describe("ImageToolPolicy", () => {
       imageGenerationModel: "gpt-image-2",
     });
     expect(policy.responseApiSnapshot()).toEqual({
+      reasoningSummary: "auto",
       useWebSocketContextReuse: false,
       useNativeCompaction: false,
     });
@@ -59,7 +60,7 @@ describe("ImageToolPolicy", () => {
       shareImagegenWithOtherModels: false,
       imageGenerationModel: "gpt-image-2.5-flare",
     });
-    await policy.updateResponseApi({ useNativeCompaction: true });
+    await policy.updateResponseApi({ useNativeCompaction: true, reasoningSummary: "concise" });
     await policy.updateContextWindow({
       contextWindow: 512_000,
     });
@@ -76,6 +77,7 @@ describe("ImageToolPolicy", () => {
       imageGenerationModel: "gpt-image-2.5-flare",
     });
     expect(policy.responseApiSnapshot()).toEqual({
+      reasoningSummary: "concise",
       useWebSocketContextReuse: false,
       useNativeCompaction: true,
     });
@@ -144,15 +146,31 @@ describe("ImageToolPolicy", () => {
 
     expect(policy.modelCatalogSnapshot()).toEqual({
       availableModels: [
-        { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", contextWindow: 272_000 },
-        { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", contextWindow: 272_000 },
-        { id: "gpt-5.6-terra", name: "GPT-5.6 Terra", contextWindow: 272_000 },
+        { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", contextWindow: 272_000, defaultContextWindow: 272_000 },
+        { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", contextWindow: 272_000, defaultContextWindow: 272_000 },
+        { id: "gpt-5.6-terra", name: "GPT-5.6 Terra", contextWindow: 272_000, defaultContextWindow: 272_000 },
       ],
       models: ["gpt-5.6-luna", "gpt-5.6-terra"],
     });
 
     await policy.updateModelCatalog({ models: ["gpt-5.6-sol"] });
     expect(policy.modelCatalogSnapshot().models).toEqual(["gpt-5.6-sol"]);
+  });
+
+  it("persists concurrent model capacity overrides and clears an individual value", async () => {
+    const policy = new ImageToolPolicy({}, [
+      { id: "gpt-astra", name: "Astra", contextWindow: 1_000_000 },
+      { id: "gpt-luna", name: "Luna", contextWindow: 300_000 },
+    ]);
+    context = attach(policy);
+    await Promise.all([
+      policy.updateModelCatalog({ modelContextWindow: { id: "gpt-astra", tokens: 600_000 } }),
+      policy.updateModelCatalog({ modelContextWindow: { id: "gpt-luna", tokens: 290_000 } }),
+    ]);
+    expect(policy.modelCatalogSnapshot().availableModels.map(model => model.contextWindow)).toEqual([600_000, 290_000]);
+    await policy.updateModelCatalog({ modelContextWindow: { id: "gpt-astra", tokens: null } });
+    expect(policy.modelCatalogSnapshot().availableModels.map(model => model.contextWindow)).toEqual([1_000_000, 290_000]);
+    expect(policy.modelContextWindows()).toEqual({ "gpt-astra": null, "gpt-luna": 290_000 });
   });
 
   it("preserves selected model ids while they are temporarily unavailable", async () => {

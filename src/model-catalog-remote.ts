@@ -6,8 +6,8 @@ import { OPENAI_CODEX_PROVIDER } from "./store.ts";
 import type { OpenAICodexCredentialStore } from "./store.ts";
 
 const CATALOG_URL = "https://chatgpt.com/backend-api/codex/models";
-// Whole client version from the Codex reference tag rust-v0.174.0-alpha.14.
-const CATALOG_CLIENT_VERSION = "0.174.0";
+const LATEST_RELEASE_URL = "https://api.github.com/repos/openai/codex/releases/latest";
+const RELEASE_TTL_MS = 60 * 60_000;
 const CATALOG_TIMEOUT_MS = 15_000;
 const CATALOG_MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -15,7 +15,6 @@ const CATALOG_MAX_BODY_BYTES = 4 * 1024 * 1024;
 export interface OpenAICodexRemoteCatalogOptions {
   readonly credentials: OpenAICodexCredentialStore;
   readonly fetch: typeof globalThis.fetch;
-  readonly clientVersion?: string;
 }
 
 interface CatalogIdentity {
@@ -75,6 +74,7 @@ function catalogIdentityKey(accountId: string, access: string): string {
 /** Fetch remote models without leaking credentials into the returned document or cache key. */
 export class OpenAICodexRemoteCatalog {
   private readonly models: ReturnType<typeof createModels>;
+  private release: { version: string; expiresAt: number } | undefined;
 
   constructor(private readonly options: OpenAICodexRemoteCatalogOptions) {
     this.models = createModels({ credentials: options.credentials });
@@ -98,10 +98,41 @@ export class OpenAICodexRemoteCatalog {
     };
   }
 
+  private async clientVersion(signal: AbortSignal): Promise<string> {
+    if (this.release && this.release.expiresAt > Date.now()) return this.release.version;
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+    try {
+      const response = await this.options.fetch(LATEST_RELEASE_URL, {
+        redirect: "error",
+        signal: timeout,
+        headers: { accept: "application/vnd.github+json", "user-agent": "dsh-openai-codex" },
+      });
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        throw new Error(`Codex release lookup failed (${response.status})`);
+      }
+      const release = await readCatalogBody(response, timeout) as { tag_name?: unknown } | null;
+      const tag = release?.tag_name;
+      const version = typeof tag === "string" ? /^rust-v(\d+\.\d+\.\d+)(?:-[a-z0-9.]+)?$/u.exec(tag)?.[1] : undefined;
+      if (version === undefined) throw new Error("Unrecognized Codex release tag");
+      timeout.throwIfAborted();
+      this.release = { version, expiresAt: Date.now() + RELEASE_TTL_MS };
+      return version;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (this.release) {
+        this.release = { ...this.release, expiresAt: Date.now() + 60_000 };
+        return this.release.version;
+      }
+      throw error;
+    }
+  }
+
   async fetch(expected: CatalogIdentity, signal: AbortSignal): Promise<{
     readonly identity: CatalogIdentity;
     readonly document: unknown;
   }> {
+    const version = await this.clientVersion(signal);
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]);
     const auth = await this.models.getAuth(OPENAI_CODEX_PROVIDER, { signal: timeout });
     const access = auth?.auth.apiKey;
@@ -112,7 +143,7 @@ export class OpenAICodexRemoteCatalog {
     }
     timeout.throwIfAborted();
     const url = new URL(CATALOG_URL);
-    url.searchParams.set("client_version", this.options.clientVersion ?? CATALOG_CLIENT_VERSION);
+    url.searchParams.set("client_version", version);
     const response = await this.options.fetch(url, {
       method: "GET",
       redirect: "error",

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   BlockAssembler,
+  ReasoningEffortId,
   ToolCallId,
   createAssistantMessage,
   createToolResultMessage,
@@ -15,6 +16,7 @@ import {
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as OpenAICodex from '../src/index.ts'
+import { remoteModelReply } from './remote-model-fixture.ts'
 
 let context: Context | undefined
 let root: string | undefined
@@ -119,6 +121,8 @@ describe('OpenAI Codex compaction request', () => {
 
     let request: { url: string; init: RequestInit } | undefined
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const catalog = remoteModelReply(input)
+      if (catalog) return catalog
       if (init === undefined) throw new Error('expected request init')
       request = { url: String(input), init }
       return new Response(responseEvents(), {
@@ -237,6 +241,8 @@ describe('OpenAI Codex compaction request', () => {
     ]
     const requests: Array<{ url: string; init: RequestInit }> = []
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const catalog = remoteModelReply(input)
+      if (catalog) return catalog
       if (init === undefined) throw new Error('expected request init')
       const request = { url: String(input), init }
       requests.push(request)
@@ -259,12 +265,13 @@ describe('OpenAI Codex compaction request', () => {
     context = ctx
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(WebRuntime)
-    await ctx.plugin(OpenAICodex, { useNativeCompaction: true })
+    await ctx.plugin(OpenAICodex, { useNativeCompaction: true, fastModeDefault: true, reasoningSummary: 'concise' })
     const compacted = new BlockAssembler()
     for await (const chunk of ctx.llm.stream({
       provider: 'openai-codex',
       model: 'gpt-5.6-sol',
       purpose: 'compaction',
+      reasoningEffort: ReasoningEffortId('high'),
       system: 'Preserve durable context.',
       messages: [
         userMessage('keep this request'),
@@ -280,10 +287,12 @@ describe('OpenAI Codex compaction request', () => {
       model: 'gpt-5.6-sol',
     }).content
 
+    ctx.openAICodex.refreshSettings({ reasoningSummary: 'detailed' })
     const continued = new BlockAssembler()
     for await (const chunk of ctx.llm.stream({
       provider: 'openai-codex',
       model: 'gpt-5.6-sol',
+      reasoningEffort: ReasoningEffortId('high'),
       system: 'Preserve durable context.',
       messages: [
         createUserMessage({
@@ -302,19 +311,24 @@ describe('OpenAI Codex compaction request', () => {
     const compactBody = requestJson(requests[0]!.init)
     const compactHeaders = new Headers(requests[0]!.init.headers)
     expect(compactHeaders.get('thread-id')).toBe('session-native-compact')
-    expect(compactHeaders.get('x-codex-routing-hint')).toBe('model=gpt-5.6-sol')
+    expect(compactHeaders.get('x-codex-routing-hint')).toBe('model=gpt-5.6-sol;tier=priority')
     expect(compactBody).toMatchObject({
       model: 'gpt-5.6-sol',
       store: false,
       stream: true,
+      service_tier: 'priority',
       instructions: 'Preserve durable context.',
       include: ['reasoning.encrypted_content'],
+      reasoning: { effort: 'high', summary: 'concise' },
     })
     expect(compactBody.input).toEqual([
       { role: 'user', content: [{ type: 'input_text', text: 'keep this request' }] },
       { type: 'compaction_trigger' },
     ])
     const continuedBody = requestJson(requests[1]!.init)
+    expect(continuedBody.service_tier).toBe('priority')
+    expect(continuedBody.reasoning).toEqual({ effort: 'high', summary: 'detailed' })
+    expect(new Headers(requests[1]!.init.headers).get('x-codex-routing-hint')).toBe('model=gpt-5.6-sol;tier=priority')
     expect(continuedBody.input).toEqual([
       ...restoredOutput,
       { role: 'user', content: [{ type: 'input_text', text: 'continue' }] },
@@ -335,6 +349,8 @@ describe('OpenAI Codex compaction request', () => {
 
     const requests: Array<{ url: string; init: RequestInit }> = []
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const catalog = remoteModelReply(input)
+      if (catalog) return catalog
       if (init === undefined) throw new Error('expected request init')
       const request = { url: String(input), init }
       requests.push(request)

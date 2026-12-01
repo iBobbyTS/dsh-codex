@@ -16,13 +16,15 @@ import {
   OPENAI_CODEX_MODEL_CATALOG_SETTINGS_PATH,
   OPENAI_CODEX_MODEL_FALLBACK_SETTINGS_PATH,
   OPENAI_CODEX_PROXY_SETTINGS_PATH,
+  OPENAI_CODEX_RESPONSE_API_SETTINGS_PATH,
   OPENAI_CODEX_SEARCH_SETTINGS_PATH,
   REMOTE_WEB_ORIGIN_NOT_TRUSTED,
   registerOpenAICodexAuthRoutes,
   trustedRequestDecision,
 } from '../src/auth-routes.ts'
 import type { OpenAICodexCredentialStore } from '../src/store.ts'
-import type { ImageToolPolicy, ImageToolPreferences } from '../src/tool-policy.ts'
+import { DEFAULT_RESPONSE_API_PREFERENCES } from '../src/tool-policy.ts'
+import type { ImageToolPolicy, ImageToolPreferences, ResponseApiPreferences } from '../src/tool-policy.ts'
 import { OpenAICodexTrustedOriginsStore } from '../src/trusted-origins.ts'
 import { OPENAI_CODEX_USAGE_EVENTS_PATH } from '../src/auth-paths.ts'
 import {
@@ -151,6 +153,34 @@ afterEach(async () => {
 })
 
 describe('OpenAI Codex Web OAuth boundary', () => {
+  it('validates reasoning summary patches independently of the Responses toggles', async () => {
+    let settings = DEFAULT_RESPONSE_API_PREFERENCES
+    const updateResponseApi = vi.fn(async (patch: Partial<ResponseApiPreferences>) => {
+      settings = { ...settings, ...patch }
+      return settings
+    })
+    const route = captureRoutes(emptyTrustedOrigins, {
+      responseApiSnapshot: () => settings, updateResponseApi,
+    } as unknown as ImageToolPolicy).find(candidate => candidate.path === OPENAI_CODEX_RESPONSE_API_SETTINGS_PATH)
+    if (!route) throw new Error('Responses API settings route was not registered')
+
+    const initial = response()
+    await route.handler(request({}), initial)
+    expect(initial.observed.status).toBe(200)
+    expect(JSON.parse(initial.observed.body ?? 'null')).toEqual(DEFAULT_RESPONSE_API_PREFERENCES)
+
+    const changed = response()
+    await route.handler(request({ method: 'POST', body: JSON.stringify({ reasoningSummary: 'none' }) }), changed)
+    expect(changed.observed.status).toBe(200)
+    expect(updateResponseApi).toHaveBeenCalledWith({ reasoningSummary: 'none' })
+    expect(JSON.parse(changed.observed.body ?? 'null')).toEqual({ ...DEFAULT_RESPONSE_API_PREFERENCES, reasoningSummary: 'none' })
+
+    const invalid = response()
+    await route.handler(request({ method: 'POST', body: JSON.stringify({ reasoningSummary: true }) }), invalid)
+    expect(invalid.observed.status).toBe(400)
+    expect(updateResponseApi).toHaveBeenCalledOnce()
+  })
+
   it('persists the search preference from a trusted settings page while signed out', async () => {
     let useCodexSearch = false
     const updateSearch = vi.fn(async (preferences: { useCodexSearch: boolean }) => {
@@ -292,6 +322,19 @@ describe('OpenAI Codex Web OAuth boundary', () => {
     expect(postResponse.observed.status).toBe(200)
     expect(updateModelCatalog).toHaveBeenCalledWith({ models: ['gpt-5.6-sol'] })
     expect(JSON.parse(postResponse.observed.body ?? 'null').models).toEqual(['gpt-5.6-sol'])
+    const capacityResponse = response()
+    const modelContextWindow = { id: 'gpt-5.6-sol', tokens: 900_000 }
+    await route.handler(request({
+      method: 'POST', body: JSON.stringify({ modelContextWindow }),
+    }), capacityResponse)
+    expect(capacityResponse.observed.status).toBe(200)
+    expect(updateModelCatalog).toHaveBeenLastCalledWith({ modelContextWindow })
+
+    const invalidCapacity = response()
+    await route.handler(request({
+      method: 'POST', body: JSON.stringify({ modelContextWindow: { ...modelContextWindow, tokens: -1 } }),
+    }), invalidCapacity)
+    expect(invalidCapacity.observed.status).toBe(400)
   })
 
   it('serves and validates the automatic model fallback toggle', async () => {

@@ -25,6 +25,8 @@ import {
 import type { Dispatcher, WebSocket } from 'undici'
 import { CodexResponsesWebSocket, decodeCodexHeaders } from './responses-websocket.ts'
 import type { ResponseApiPreferences } from './tool-policy.ts'
+import { getOpenAICodexModelCapabilities } from './model-catalog.ts'
+import type { ReasoningSummary } from './reasoning-summary.ts'
 
 /** Responses endpoint used by the official Codex client, including V2 compaction. */
 export const OPENAI_CODEX_RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses'
@@ -34,6 +36,7 @@ const COMPACTION_MARKER_OPEN = '<dsh-openai-codex-compaction-4f5cf1b7-v1>'
 const COMPACTION_MARKER_CLOSE = '</dsh-openai-codex-compaction-4f5cf1b7-v1>'
 const NO_SESSION = '<no-session>'
 const TURN_STATE_HEADER = 'x-codex-turn-state'
+const ROUTING_HINT_HEADER = 'x-codex-routing-hint'
 const LITE_HEADER = 'x-openai-internal-codex-responses-lite'
 const MAX_TURN_STATES = 512
 
@@ -83,6 +86,15 @@ function codexModel(model: Model<Api>): boolean {
   )
 }
 
+function routingHint(modelId: string, body?: JsonRecord): string {
+  const slug = body?.['model']
+  const model = typeof slug === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(slug) ? slug : modelId
+  const tier = body?.['service_tier']
+  return typeof tier === 'string' && /^[a-z][a-z0-9_-]*$/u.test(tier)
+    ? `model=${model};tier=${tier}`
+    : `model=${model}`
+}
+
 function contentId(prefix: string, value: unknown): string {
   return `${prefix}_${createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 40)}`
 }
@@ -111,17 +123,26 @@ function liteTools(tools: readonly unknown[]): unknown[] {
   return result
 }
 
-function responsesPayload(payload: JsonRecord, lite: boolean): JsonRecord {
-  let result = payload
-  const reasoning = isRecord(payload['reasoning']) ? payload['reasoning'] : undefined
-  const summary = reasoning?.['summary']
-  if (typeof summary === 'string' && summary !== 'none') {
-    const streamOptions = isRecord(payload['stream_options']) ? payload['stream_options'] : {}
-    result = {
-      ...result,
-      stream_options: { reasoning_summary_delivery: 'sequential_cutoff', ...streamOptions },
-    }
+function responsesPayload(
+  payload: JsonRecord,
+  lite: boolean,
+  model: Model<Api>,
+  summary: ReasoningSummary,
+): JsonRecord {
+  const { reasoning: originalReasoning, stream_options: originalStreamOptions, ...result } = payload
+  const reasoning = isRecord(originalReasoning) ? { ...originalReasoning } : {}
+  const streamOptions = isRecord(originalStreamOptions) ? { ...originalStreamOptions } : {}
+  const supportsSummary = getOpenAICodexModelCapabilities(model).supportsReasoningSummary
+  if (summary !== 'none' && model.reasoning && supportsSummary !== false
+    && reasoning['effort'] !== 'none' && reasoning['effort'] !== 'off') {
+    reasoning['summary'] = summary
+    streamOptions['reasoning_summary_delivery'] ??= 'sequential_cutoff'
+  } else {
+    delete reasoning['summary']
+    delete streamOptions['reasoning_summary_delivery']
   }
+  if (Object.keys(reasoning).length > 0) result['reasoning'] = reasoning
+  if (Object.keys(streamOptions).length > 0) result['stream_options'] = streamOptions
   if (!lite || !Array.isArray(result['input'])) return result
   const { tools, instructions, input, ...rest } = result
   const prefix: unknown[] = []
@@ -482,9 +503,10 @@ export class OpenAICodexResponseRuntime {
     const compaction = (this.compactionCalls.get(key) ?? 0) > 0
     const preferences = this.preferences()
     if (compaction && preferences.useNativeCompaction) {
-      return this.nativeCompactionStream(provider, model, context, options)
+      return this.nativeCompactionStream(provider, model, context, preferences.reasoningSummary, options)
     }
-    return this.standardStream(provider, model, context, options, !compaction && preferences.useWebSocketContextReuse, !compaction)
+    return this.standardStream(provider, model, context, options, preferences.reasoningSummary,
+      !compaction && preferences.useWebSocketContextReuse, !compaction)
   }
 
   private standardStream(
@@ -492,6 +514,7 @@ export class OpenAICodexResponseRuntime {
     model: Model<Api>,
     context: PiContext,
     options: SimpleStreamOptions | undefined,
+    reasoningSummary: ReasoningSummary,
     reuseWebSocketContext: boolean,
     conversation = true,
   ): AssistantMessageEventStream {
@@ -501,6 +524,7 @@ export class OpenAICodexResponseRuntime {
     const turnId = sessionId === undefined ? undefined : this.runtimeOptions.getTurnId?.(sessionId)
     const transport = options?.fetch ?? this.requestFetch
     const generation = this.connectionGeneration
+    let hint = routingHint(model.id)
     let settled: ((id: string | undefined, output: readonly unknown[]) => void) | undefined
     const stream = provider.streamSimple(model, context, {
       ...options,
@@ -509,6 +533,7 @@ export class OpenAICodexResponseRuntime {
         this.ensureConnectionCurrent(generation)
         if (init === undefined || !codexEndpoint(input)) return await transport(input, init)
         const headers = new Headers(init.headers)
+        if (firstParty) headers.set(ROUTING_HINT_HEADER, hint)
         const account = headers.get('chatgpt-account-id')
         const state = this.getTurnState(sessionId, turnId, account, model.id)
         if (state?.token !== undefined) headers.set(TURN_STATE_HEADER, state.token)
@@ -551,8 +576,10 @@ export class OpenAICodexResponseRuntime {
         const input = Array.isArray(payload['input']) ? expandNativeCompactionMarkers(payload['input']) : payload['input']
         const expanded = { ...payload, input }
         const custom = this.runtimeOptions.transformPayload?.(expanded, model.id, false) ?? expanded
-        const transformed = firstParty ? responsesPayload(custom, lite) : custom
-        return await options?.onPayload?.(transformed, payloadModel) ?? transformed
+        const transformed = firstParty ? responsesPayload(custom, lite, model, reasoningSummary) : custom
+        const body = await options?.onPayload?.(transformed, payloadModel) ?? transformed
+        if (firstParty && isRecord(body)) hint = routingHint(model.id, body)
+        return body
       },
     })
     if (reuseWebSocketContext) {
@@ -602,11 +629,12 @@ export class OpenAICodexResponseRuntime {
     provider: Provider,
     model: Model<Api>,
     context: PiContext,
+    reasoningSummary: ReasoningSummary,
     options?: SimpleStreamOptions,
   ): AssistantMessageEventStream {
     const target = createAssistantMessageEventStream()
     const generation = this.connectionGeneration
-    void this.requestNativeCompaction(model, context, options).then(
+    void this.requestNativeCompaction(model, context, reasoningSummary, options).then(
       response => {
         const source = markerStream(model, response)
         void (async () => { for await (const event of source) target.push(event) })()
@@ -614,7 +642,7 @@ export class OpenAICodexResponseRuntime {
       error => {
         const source = options?.signal?.aborted === true || generation !== this.connectionGeneration
           ? failedStream(model, error, options?.signal)
-          : this.standardStream(provider, model, context, options, false, false)
+          : this.standardStream(provider, model, context, options, reasoningSummary, false, false)
         void (async () => { for await (const event of source) target.push(event) })()
       },
     )
@@ -624,6 +652,7 @@ export class OpenAICodexResponseRuntime {
   private async requestNativeCompaction(
     model: Model<Api>,
     context: PiContext,
+    reasoningSummary: ReasoningSummary,
     options?: SimpleStreamOptions,
   ): Promise<CompactResponse> {
     const generation = this.connectionGeneration
@@ -662,14 +691,14 @@ export class OpenAICodexResponseRuntime {
       include: ['reasoning.encrypted_content'],
       ...mappedEffort === undefined || mappedEffort === null
         ? {}
-        : { reasoning: { effort: mappedEffort, summary: 'auto' } },
+        : { reasoning: { effort: mappedEffort } },
       ...options?.sessionId === undefined ? {} : { prompt_cache_key: options.sessionId },
       text: { verbosity: 'low' },
     }
     const lite = codexModel(model) && this.runtimeOptions.usesResponsesLite?.(model.id, model) === true
     const transformed = this.runtimeOptions.transformPayload?.(rawPayload, model.id, true) ?? rawPayload
     const retained = retainedCompactionInput(Array.isArray(transformed['input']) ? transformed['input'] : input)
-    let body: unknown = responsesPayload(transformed, lite)
+    let body: unknown = responsesPayload(transformed, lite, model, reasoningSummary)
     if (options?.onPayload !== undefined) {
       body = await options.onPayload(body, model) ?? body
     }
@@ -692,7 +721,7 @@ export class OpenAICodexResponseRuntime {
       headers.set('thread-id', options.sessionId)
       headers.set('x-client-request-id', options.sessionId)
     }
-    headers.set('x-codex-routing-hint', `model=${model.id}`)
+    headers.set(ROUTING_HINT_HEADER, routingHint(model.id, body))
     const maxRetries = Math.min(MAX_NATIVE_COMPACTION_RETRIES, Math.max(0, options?.maxRetries ?? MAX_NATIVE_COMPACTION_RETRIES))
     let lastError: unknown
     for (let attempt = 0; attempt <= maxRetries; attempt++) {

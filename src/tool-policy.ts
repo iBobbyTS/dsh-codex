@@ -9,6 +9,8 @@ import type { ProxyPreferences } from "./proxy.ts";
 import { OPENAI_CODEX_PROVIDER } from "./store.ts";
 import { DEFAULT_OPENAI_CODEX_IMAGE_MODEL } from "./image-model.ts";
 import type { OpenAICodexImageModel } from "./image-model.ts";
+import { DEFAULT_REASONING_SUMMARY } from "./reasoning-summary.ts";
+import type { ReasoningSummary } from "./reasoning-summary.ts";
 
 /** User-controlled image-tool integration. */
 export interface ImageToolPreferences {
@@ -22,8 +24,9 @@ export interface SearchPreferences {
   useCodexSearch: boolean;
 }
 
-/** Experimental request behavior used only by the OpenAI Codex adapter. */
+/** Request preferences used only by the OpenAI Codex adapter. */
 export interface ResponseApiPreferences {
+  reasoningSummary: ReasoningSummary;
   useWebSocketContextReuse: boolean;
   useNativeCompaction: boolean;
 }
@@ -39,11 +42,13 @@ export interface ModelCatalogEntry {
   id: string;
   name: string;
   contextWindow: number;
+  defaultContextWindow?: number;
 }
 
 /** Live subset advertised through dsh model discovery. */
 export interface ModelCatalogPreferences {
   models: string[];
+  modelContextWindow?: { id: string; tokens: number | null };
 }
 
 /** Fast Mode behavior applied to every Codex session. */
@@ -73,7 +78,10 @@ interface OpenAICodexPreferences
     ModelFallbackPreferences,
     ProxyPreferences {
   models?: string[] | undefined;
+  modelContextWindows?: Record<string, number | null> | undefined;
 }
+
+const DEFAULT_MODEL_WINDOWS: Readonly<Record<string, number | null>> = Object.freeze({});
 
 /** Defaults keep generic vision-model interoperability enabled. */
 export const DEFAULT_IMAGE_TOOL_PREFERENCES: ImageToolPreferences = {
@@ -88,6 +96,7 @@ export const DEFAULT_SEARCH_PREFERENCES: SearchPreferences = {
 
 /** Conservative defaults preserve the established stateless Harness behavior. */
 export const DEFAULT_RESPONSE_API_PREFERENCES: ResponseApiPreferences = {
+  reasoningSummary: DEFAULT_REASONING_SUMMARY,
   useWebSocketContextReuse: false,
   useNativeCompaction: false,
 };
@@ -113,6 +122,7 @@ export class ImageToolPolicy {
   private persist: ((patch: Partial<OpenAICodexPreferences>) => Promise<void>) | undefined;
   private readonly imageWatchers = new Set<() => void>();
   private readonly proxyWatchers = new Set<() => void>();
+  private windowUpdates = Promise.resolve();
   private readonly resolveModelCatalog: () => readonly ModelCatalogEntry[];
 
   private get modelCatalog(): readonly ModelCatalogEntry[] {
@@ -198,15 +208,16 @@ export class ImageToolPolicy {
     return this.searchSnapshot();
   }
 
-  /** Return the current Codex-only Responses API experiments. */
+  /** Return the current Codex-only Responses API preferences. */
   responseApiSnapshot(): ResponseApiPreferences {
     return {
+      reasoningSummary: this.current.reasoningSummary,
       useWebSocketContextReuse: this.current.useWebSocketContextReuse,
       useNativeCompaction: this.current.useNativeCompaction,
     };
   }
 
-  /** Persist a partial Responses API experiment update. */
+  /** Persist a partial Responses API preference update. */
   async updateResponseApi(
     patch: Partial<ResponseApiPreferences>
   ): Promise<ResponseApiPreferences> {
@@ -287,11 +298,21 @@ export class ImageToolPolicy {
     return this.proxySnapshot();
   }
 
+  modelContextWindows(): Readonly<Record<string, number | null>> {
+    return this.current.modelContextWindows ?? DEFAULT_MODEL_WINDOWS;
+  }
+
   /** Return available models and the live discovery subset for the browser. */
   modelCatalogSnapshot(): ModelCatalogSettings {
     const catalog = this.modelCatalog;
+    const windows = this.modelContextWindows();
     return {
-      availableModels: catalog.map((model) => ({ ...model })),
+      availableModels: catalog.map((model) => ({
+        ...model,
+        defaultContextWindow: this.current.contextWindow ?? model.contextWindow,
+        contextWindow: (Object.hasOwn(windows, model.id) ? windows[model.id] : undefined)
+          ?? this.current.contextWindow ?? model.contextWindow,
+      })),
       models: this.current.models === undefined ? catalog.map(model => model.id) : this.normalizeModels(this.current.models),
     };
   }
@@ -300,6 +321,18 @@ export class ImageToolPolicy {
   async updateModelCatalog(
     patch: Partial<ModelCatalogPreferences>
   ): Promise<ModelCatalogSettings> {
+    const window = patch.modelContextWindow;
+    if (window !== undefined) {
+      const update = this.windowUpdates.then(async () => {
+        if (!this.modelCatalog.some(model => model.id === window.id)) {
+          throw new Error("Model is unavailable in the Codex catalog");
+        }
+        const windows = { ...this.modelContextWindows(), [window.id]: window.tokens };
+        await this.commit({ modelContextWindows: windows });
+      });
+      this.windowUpdates = update.catch(() => undefined);
+      await update;
+    }
     if (patch.models === undefined) return this.modelCatalogSnapshot();
     const availableIds = new Set(this.modelCatalog.map((model) => model.id));
     const unavailableSelections = [
@@ -327,7 +360,7 @@ export class ImageToolPolicy {
   }
 
   private replace(next: OpenAICodexPreferences): void {
-    // Keep saved ids if the optional Codex cache is temporarily unavailable.
+    // Keep saved ids if the remote Codex catalog is temporarily unavailable.
     // Discovery filters against the current catalog without deleting preferences.
     next = { ...next, models: next.models === undefined ? undefined : [...next.models] };
     const imageChanged =

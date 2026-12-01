@@ -110,7 +110,7 @@ async function adapterFixture(fetch: typeof globalThis.fetch, nativeCompaction =
     expires: Date.now() + 60 * 60_000,
   }))
   const adapter = createOpenAICodexAdapter(credentials, () => undefined, () => ({
-    useWebSocketContextReuse: false, useNativeCompaction: nativeCompaction,
+    reasoningSummary: 'auto', useWebSocketContextReuse: false, useNativeCompaction: nativeCompaction,
   }), undefined, undefined, undefined, fetch, undefined, provider)
   const prepared = await adapter.prepareCall(OPENAI_CODEX_PROVIDER, model.id)
   return async (config: ModelSelection, messages: RequestMessage[], purpose?: 'compaction') => {

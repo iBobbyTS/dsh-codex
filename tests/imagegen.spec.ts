@@ -15,6 +15,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as OpenAICodex from '../src/index.ts'
+import { remoteModelReply } from './remote-model-fixture.ts'
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64')
 const GIF_1X1 = Buffer.from('47494638396101000100800000000000ffffff21f90401000000002c000000000100010000020244010021f90401000000002c00000000010001000002024401003b', 'hex')
@@ -75,6 +76,12 @@ async function setup(
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(WebRuntime)
   await ctx.plugin(OpenAICodex, config)
+  vi.stubGlobal('fetch', async (input: URL | Request | string) => {
+    const response = remoteModelReply(input)
+    if (response === undefined) throw new Error(`Unexpected catalog request: ${input}`)
+    return response
+  })
+  await ctx.llm.listModels(OpenAICodex.OPENAI_CODEX_PROVIDER)
   return ctx
 }
 

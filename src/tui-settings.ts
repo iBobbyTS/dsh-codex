@@ -1,6 +1,7 @@
 /** Display metadata for dsh-tui's optional SettingsSection service. */
 
 import { OPENAI_CODEX_IMAGE_MODELS } from "./image-model.ts";
+import { REASONING_SUMMARIES } from "./reasoning-summary.ts";
 
 interface LocalizedText {
   en: string;
@@ -86,6 +87,8 @@ export function openAICodexTuiSettingsSection(
       },
       field("fastModeDefault", "boolean", "Fast Mode by default", "默认启用快速模式", "responses"),
       field("automaticModelFallback", "boolean", "Authorized model fallback", "后端授权的模型回退", "responses"),
+      field("reasoningSummary", "select", "Reasoning summary", "推理摘要", "responses",
+        REASONING_SUMMARIES.map(value => ({ value, label: value[0]!.toUpperCase() + value.slice(1) }))),
       field("useWebSocketContextReuse", "boolean", "Reuse WebSocket context", "复用 WebSocket 上下文", "responses"),
       field("useNativeCompaction", "boolean", "Native Codex compaction", "Codex 原生压缩", "responses"),
       {

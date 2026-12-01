@@ -1,10 +1,10 @@
-import { readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { OpenAICodexCatalogAuthorizationError, OpenAICodexRemoteCatalog } from "./model-catalog-remote.ts";
 import type { OpenAICodexRemoteCatalogOptions } from "./model-catalog-remote.ts";
 
+import { OPENAI_CODEX_PROVIDER } from "./store.ts";
+
+const EMPTY_MODELS: readonly OpenAICodexModel[] = [];
 const REMOTE_CATALOG_TTL_MS = 5 * 60_000;
 const REMOTE_CATALOG_RETRY_MS = 60_000;
 
@@ -12,6 +12,8 @@ const REMOTE_CATALOG_RETRY_MS = 60_000;
 export interface OpenAICodexModelCapabilities {
   readonly useResponsesLite: boolean;
   readonly supportsReasoningEffortUpdates: boolean;
+  readonly supportsReasoningSummary?: boolean;
+  readonly serviceTiers?: readonly string[];
 }
 
 /** pi-ai model carrying optional, provider-owned metadata. */
@@ -27,21 +29,6 @@ export function getOpenAICodexModelCapabilities(model: Model<Api> | undefined): 
   return (model as OpenAICodexModel | undefined)?.codex ?? DEFAULT_CAPABILITIES;
 }
 
-/** Keep retired GPT generations out while allowing later and non-versioned routes. */
-export function isSupportedOpenAICodexModel(id: string): boolean {
-  const version = /^gpt-(\d+)(?:\.(\d+))?(?:-|$)/u.exec(id);
-  if (version === null) return true;
-  const major = Number(version[1]);
-  const minor = Number(version[2] ?? 0);
-  return major > 5 || (major === 5 && minor >= 5);
-}
-
-/** Only model metadata is shared with Codex; its credentials are never read. */
-export function openAICodexModelsCachePath(): string {
-  return process.env["DSH_CODEX_MODELS_CACHE"]?.trim() ||
-    join(process.env["CODEX_HOME"]?.trim() || join(homedir(), ".codex"), "models_cache.json");
-}
-
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined;
@@ -51,31 +38,69 @@ function positiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-/** Merge picker-visible Codex metadata while preserving bundled transport and pricing. */
-export function mergeOpenAICodexModels(
-  bundled: readonly Model<Api>[],
-  document: unknown
-): readonly OpenAICodexModel[] {
-  const filtered = bundled.filter((model) => isSupportedOpenAICodexModel(model.id));
-  const available = filtered.length === bundled.length ? bundled : filtered;
+const slugOrder = new Intl.Collator("en", { numeric: true });
+const numericVersion = /^\d+(?:\.\d+)*$/u;
+
+function descendingSlug(left: OpenAICodexModel, right: OpenAICodexModel): number {
+  return slugOrder.compare(right.id, left.id);
+}
+
+function orderModels(models: readonly OpenAICodexModel[]): OpenAICodexModel[] {
+  const newest = new Map<string, { model: OpenAICodexModel; version: string }>();
+  const daybreak: OpenAICodexModel[] = [];
+  for (const model of models) {
+    if (model.id.includes("daybreak")) {
+      daybreak.push(model);
+      continue;
+    }
+    const segments = model.id.split("-");
+    const version = segments[1];
+    const family = segments.at(-1);
+    if (segments.length < 3 || !version || !family || !numericVersion.test(version)) continue;
+    const previous = newest.get(family);
+    const comparison = previous === undefined ? 1 : slugOrder.compare(version, previous.version);
+    if (previous === undefined || comparison > 0 || (comparison === 0 && descendingSlug(model, previous.model) < 0)) {
+      newest.set(family, { model, version });
+    }
+  }
+  const featured = [...newest.values()].sort((left, right) =>
+    slugOrder.compare(right.version, left.version) || slugOrder.compare(left.model.id, right.model.id)
+  ).map(entry => entry.model);
+  const leading = new Set([...featured, ...daybreak]);
+  const remaining = models.filter(model => !leading.has(model)).sort(descendingSlug);
+  return [...featured, ...daybreak.sort(descendingSlug), ...remaining];
+}
+
+function displayName(id: string, provided: unknown): string {
+  if (/^(?:daybreak-.+|gpt-\d+(?:\.\d+)*-[a-z]+)$/u.test(id)) {
+    return id.split("-").map(word => word === "gpt" ? "GPT" : word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+  }
+  return typeof provided === "string" && provided.trim() ? provided : id;
+}
+
+function defaultWindow(id: string): number {
+  if (id.includes("daybreak") || /-(?:astra|sol)$/u.test(id)) return 1_000_000;
+  if (id.includes("terra")) return 500_000;
+  if (id.includes("luna")) return 300_000;
+  return 1_000_000;
+}
+
+/** Read picker-visible chat models from the authenticated Codex catalog. */
+export function parseOpenAICodexModels(document: unknown): readonly OpenAICodexModel[] {
   const entries = record(document)?.["models"];
-  const transport = available[0];
-  if (!Array.isArray(entries) || transport === undefined) return available;
-  const known = new Map(available.map(model => [model.id, model]));
+  if (!Array.isArray(entries)) throw new Error("Invalid Codex model catalog");
   const discovered = new Map<string, OpenAICodexModel>();
   for (const value of entries) {
     const entry = record(value);
     const id = entry?.["slug"];
-    const contextWindow = entry?.["context_window"];
     if (!entry || entry["visibility"] !== "list" ||
-      typeof id !== "string" || !isSupportedOpenAICodexModel(id) ||
+      typeof id !== "string" || id === "gpt-reserve" ||
       !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) ||
-      !positiveInteger(contextWindow) || discovered.has(id)) continue;
-    const existing = known.get(id);
+      discovered.has(id)) continue;
     const modalities = entry["input_modalities"];
     const input: ("text" | "image")[] = Array.isArray(modalities)
       ? modalities.filter((item): item is "text" | "image" => item === "text" || item === "image")
-      : existing?.input ?? ["text", "image"];
+      : ["text", "image"];
     if (!input.includes("text")) continue;
     const levels = entry["supported_reasoning_levels"];
     const efforts = Array.isArray(levels)
@@ -90,42 +115,39 @@ export function mergeOpenAICodexModels(
       }
       if (!efforts.includes("minimal") && efforts.includes("low")) thinkingLevelMap.minimal = "low";
     }
+    const contextWindow = defaultWindow(id);
+    const maxOutputTokens = entry["max_output_tokens"];
+    const advertisedTiers = entry["service_tiers"];
+    const serviceTiers = Array.isArray(advertisedTiers) ? advertisedTiers.flatMap(tier => {
+      const id = record(tier)?.["id"];
+      return typeof id === "string" && /^[a-z][a-z0-9_-]*$/u.test(id) ? [id] : [];
+    }) : [];
     discovered.set(id, {
-      ...(existing ?? {
-        id,
-        api: transport.api,
-        provider: transport.provider,
-        baseUrl: transport.baseUrl,
-        // Subscription usage has no discoverable per-token price. Do not copy
-        // an unrelated model's rates or its model-specific compatibility flags.
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      }),
-      name: typeof entry["display_name"] === "string" && entry["display_name"].trim()
-        ? entry["display_name"] : existing?.name ?? id,
+      id,
+      api: "openai-codex-responses",
+      provider: OPENAI_CODEX_PROVIDER,
+      baseUrl: "https://chatgpt.com/backend-api",
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      name: displayName(id, entry["display_name"]),
       contextWindow,
-      maxTokens: Math.min(existing?.maxTokens ?? 128_000, contextWindow),
+      maxTokens: Math.min(positiveInteger(maxOutputTokens) ? maxOutputTokens : 128_000, contextWindow),
       input,
-      reasoning: efforts === undefined ? existing?.reasoning ?? true : efforts.length > 0,
+      reasoning: efforts === undefined || efforts.length > 0,
       ...(efforts === undefined ? {} : { thinkingLevelMap }),
       codex: Object.freeze({
         useResponsesLite: entry["use_responses_lite"] === true,
         supportsReasoningEffortUpdates: entry["supports_reasoning_effort_updates"] === true,
+        ...(typeof entry["supports_reasoning_summary_parameter"] === "boolean"
+          ? { supportsReasoningSummary: entry["supports_reasoning_summary_parameter"] } : {}),
+        serviceTiers: Object.freeze(serviceTiers),
       }),
     });
   }
-  if (discovered.size === 0) return available;
-  const bundledIds = new Set(available.map((model) => model.id));
-  return [
-    ...available.map((model) => discovered.get(model.id) ?? model),
-    ...[...discovered.values()].filter((model) => !bundledIds.has(model.id)),
-  ];
+  return orderModels([...discovered.values()]);
 }
 
-/** Reload changed metadata without invalidating in-flight request snapshots. */
+/** Cache the last authenticated remote catalog for the current credential. */
 export class OpenAICodexModelCatalog {
-  private signature: string | undefined;
-  private current: readonly OpenAICodexModel[];
-  private readonly bundled: readonly OpenAICodexModel[];
   private readonly remote: OpenAICodexRemoteCatalog | undefined;
   private remoteSnapshot: {
     readonly key: string;
@@ -138,14 +160,7 @@ export class OpenAICodexModelCatalog {
     readonly result: Promise<readonly OpenAICodexModel[]>;
   } | undefined;
 
-  constructor(
-    bundled: readonly Model<Api>[],
-    private readonly filename = openAICodexModelsCachePath(),
-    remote?: OpenAICodexRemoteCatalogOptions,
-  ) {
-    const available = bundled.filter((model) => isSupportedOpenAICodexModel(model.id));
-    this.bundled = available.length === bundled.length ? bundled : available;
-    this.current = this.bundled;
+  constructor(remote?: OpenAICodexRemoteCatalogOptions) {
     this.remote = remote === undefined ? undefined : new OpenAICodexRemoteCatalog(remote);
   }
 
@@ -155,7 +170,7 @@ export class OpenAICodexModelCatalog {
     if (snapshot !== undefined && this.remote?.credentialSignature() === snapshot.credentialSignature) {
       return snapshot.models;
     }
-    return this.readLocalModels();
+    return EMPTY_MODELS;
   }
 
   /** Invalidate in-memory official metadata on sign-in, sign-out, or service disposal. */
@@ -196,8 +211,7 @@ export class OpenAICodexModelCatalog {
         if (signal.aborted) return this.getModels();
         if (this.remoteSnapshot?.key !== fetched.identity.key) this.remoteSnapshot = undefined;
         refreshKey = fetched.identity.key;
-        const models = mergeOpenAICodexModels(this.bundled, fetched.document);
-        if (models === this.bundled) throw new Error("OpenAI Codex catalog had no usable models");
+        const models = parseOpenAICodexModels(fetched.document);
 
         this.remoteSnapshot = { key: refreshKey, credentialSignature: fetched.identity.signature, models };
         this.nextAttempt = { key: refreshKey, after: Date.now() + REMOTE_CATALOG_TTL_MS };
@@ -209,24 +223,5 @@ export class OpenAICodexModelCatalog {
       }
     }
     return this.getModels();
-  }
-
-  private readLocalModels(): readonly OpenAICodexModel[] {
-    try {
-      const stat = statSync(this.filename);
-      if (!stat.isFile() || stat.size > 10 * 1024 * 1024) return this.current;
-      const signature = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-      if (signature === this.signature) return this.current;
-      const document: unknown = JSON.parse(readFileSync(this.filename, "utf8").replace(/^\uFEFF/, ""));
-      const next = mergeOpenAICodexModels(this.bundled, document);
-      // A partial rewrite, unsupported schema, or empty response must not erase
-      // the last usable catalog. Try again when Codex replaces the file.
-      if (next !== this.bundled) this.current = next;
-      this.signature = signature;
-    } catch {
-      // Codex is optional. Missing, unreadable, and interrupted writes all
-      // fall back to the last good snapshot (initially the bundled catalog).
-    }
-    return this.current;
   }
 }

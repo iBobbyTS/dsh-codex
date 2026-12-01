@@ -11,6 +11,7 @@ import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as OpenAICodex from '../src/index.ts'
+import { remoteModelReply } from './remote-model-fixture.ts'
 import { enhancedReadImageTool, installReadImageEnhancement } from '../src/read-image-enhancement.ts'
 import { ImageToolPolicy } from '../src/tool-policy.ts'
 import type { PublicHttpRuntime } from '../src/public-http.ts'
@@ -97,7 +98,17 @@ async function setup(publicHttpRuntime?: PublicHttpRuntime): Promise<Context> {
   await context.plugin(LocalAttachmentStore, { dshHome })
   await context.plugin(LlmRuntime)
   await context.plugin(WebRuntime)
-  await context.plugin(OpenAICodex)
+  const credentials = new OpenAICodex.OpenAICodexCredentialStore(join(dshHome, 'auth.json'))
+  await credentials.modify(OpenAICodex.OPENAI_CODEX_PROVIDER, async () => ({
+    type: 'oauth', accountId: 'test-account', access: 'test-access',
+    refresh: 'test-refresh', expires: Date.now() + 3_600_000,
+  }))
+  vi.stubGlobal('fetch', async (input: URL | Request | string) => {
+    const reply = remoteModelReply(input)
+    if (reply === undefined) throw new Error(`Unexpected catalog request: ${input}`)
+    return reply
+  })
+  await context.plugin(OpenAICodex, { credentialFile: credentials.filename })
   context.tools.register(enhancedReadImageTool(context, baseReadImage(context), publicHttpRuntime))
   return context
 }

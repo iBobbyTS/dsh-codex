@@ -16,14 +16,27 @@ import {
   OPENAI_CODEX_REQUEST_IMAGE_PIXEL_BUDGET,
   OPENAI_CODEX_RETRY_POLICY,
   openAICodexRequestImagePixelBudget,
-  withCurrentOpenAICodexModels,
 } from "../src/adapter.ts";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
+import { parseOpenAICodexModels } from "../src/model-catalog.ts";
 import { Config } from "../src/index.ts";
 
 function signedOutCredentials(): OpenAICodexCredentialStore {
   const credentials = new OpenAICodexCredentialStore();
   vi.spyOn(credentials, "read").mockResolvedValue(undefined);
   return credentials;
+}
+
+function fixtureProvider() {
+  const models = parseOpenAICodexModels({
+    models: ["gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.5"].map(slug => ({
+      slug, visibility: "list",
+    })),
+  });
+  const luna = models.find(model => model.id === "gpt-5.6-luna")!;
+  const provider = openaiCodexProvider();
+  const entries = [...models, { ...luna, id: OPENAI_CODEX_LUNA_RESERVE_MODEL, name: "Luna Reserve" }];
+  return { ...provider, getModels: () => entries };
 }
 
 describe("OpenAI Codex adapter policy", () => {
@@ -45,7 +58,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false })
+      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false })
     );
     const profile = (
       adapter as unknown as {
@@ -118,7 +131,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => store,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false })
+      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false })
     );
     const resolved = (
       adapter as unknown as {
@@ -148,7 +161,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false })
+      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false })
     );
 
     expect(adapter.providerRetryPolicy(OPENAI_CODEX_PROVIDER)).toBe(
@@ -173,15 +186,16 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false }),
+      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
       undefined,
-      () => ["gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-terra"]
+      () => ["gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-terra"],
+      undefined, undefined, undefined, fixtureProvider()
     );
 
     const models = await adapter.listModels(OPENAI_CODEX_PROVIDER);
     expect(models.map((model) => model.id)).toEqual([
-      "gpt-5.6-terra",
       "gpt-5.6-luna",
+      "gpt-5.6-terra",
     ]);
 
     await expect(
@@ -196,7 +210,8 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false })
+      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
+      undefined, undefined, undefined, undefined, undefined, fixtureProvider()
     );
 
     expect(
@@ -228,10 +243,11 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false }),
+      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
       undefined,
       undefined,
-      () => contextWindow
+      () => contextWindow,
+      undefined, undefined, fixtureProvider()
     );
 
     const profileLoader = (
@@ -252,7 +268,7 @@ describe("OpenAI Codex adapter policy", () => {
     await expect(
       adapter.resolveModel(OPENAI_CODEX_PROVIDER, "gpt-5.6-sol")
     ).resolves.toMatchObject({
-      context: { contextWindow: 272_000 },
+      context: { contextWindow: 1_000_000 },
     });
 
     contextWindow = 512_000;
@@ -265,7 +281,7 @@ describe("OpenAI Codex adapter policy", () => {
         ?.piProvider.getModels()
         .find((model) => model.id === "gpt-5.6-sol")
     ).toMatchObject({
-      contextWindow: 272_000,
+      contextWindow: 1_000_000,
     });
     expect(
       secondProfiles
@@ -286,100 +302,13 @@ describe("OpenAI Codex adapter policy", () => {
         OPENAI_CODEX_LUNA_RESERVE_MODEL
       )
     ).resolves.toMatchObject({
-      context: { contextWindow: 272_000 },
+      context: { contextWindow: 300_000 },
     });
   });
 
-  it("projects provider context capacities into the settings catalog", () => {
-    const catalog = openAICodexModelCatalog();
-    expect(catalog.map((model) => model.id)).toEqual([
-      "gpt-6-astra",
-      "gpt-6-sol",
-      "gpt-6-luna",
-      "gpt-5.6-sol",
-      "gpt-5.6-terra",
-      "gpt-5.6-luna",
-      "gpt-5.5",
-      "gpt-6.1-sol",
-    ]);
-    expect(catalog.find((model) => model.id === "gpt-6-astra")).toMatchObject({
-      name: "GPT-6 Astra",
-      contextWindow: 272_000,
-    });
-    expect(catalog.find((model) => model.id === "gpt-6-sol")).toMatchObject({
-      name: "GPT-6 Sol",
-      contextWindow: 272_000,
-    });
-    expect(catalog.find((model) => model.id === "gpt-6-luna")).toMatchObject({
-      name: "GPT-6 Luna",
-      contextWindow: 272_000,
-    });
-    const models = createOpenAICodexModelProvider().getModels();
-    expect(models.find((model) => model.id === "gpt-6-sol")).toMatchObject({
-      maxTokens: 128_000,
-      cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
-      thinkingLevelMap: { off: "none", low: "low", max: "max" },
-    });
-    expect(models.find((model) => model.id === "gpt-6-luna")).toMatchObject({
-      maxTokens: 128_000,
-      cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
-      thinkingLevelMap: { off: "none", low: "low", max: "max" },
-    });
-  });
-
-  it("uses the current generation as a fallback when legacy templates disappear", () => {
-    const current = createOpenAICodexModelProvider();
-    const astra = current.getModels().find((model) => model.id === "gpt-6-astra");
-    expect(astra).toBeDefined();
-    const legacy = astra === undefined ? [] : [astra];
-    const provider = withCurrentOpenAICodexModels({
-      ...current,
-      getModels: () => legacy,
-    });
-    const supplemented = provider.getModels();
-
-    expect(supplemented.map((model) => model.id)).toEqual([
-      "gpt-6-astra",
-      "gpt-6-sol",
-      "gpt-6-luna",
-    ]);
-    expect(provider.getModels()).toBe(supplemented);
-    expect(withCurrentOpenAICodexModels({ ...current, getModels: () => [] }).getModels())
-      .toEqual([]);
-  });
-
-  it("keeps authoritative catalog entries when pi-ai gains the current models", () => {
-    const current = createOpenAICodexModelProvider();
-    const models = current.getModels().map((model) =>
-      model.id === "gpt-6-sol" ? { ...model, name: "Upstream GPT-6 Sol" } : model
-    );
-    const supplemented = withCurrentOpenAICodexModels({
-      ...current,
-      getModels: () => models,
-    }).getModels();
-
-    expect(supplemented.filter((model) => model.id === "gpt-6-sol")).toHaveLength(1);
-    expect(supplemented.find((model) => model.id === "gpt-6-sol")?.name)
-      .toBe("Upstream GPT-6 Sol");
-  });
-
-  it("advertises the full provider catalog when no model list is configured", async () => {
-    const adapter = createOpenAICodexAdapter(
-      signedOutCredentials(),
-      () => undefined,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false })
-    );
-
-    const models = await adapter.listModels(OPENAI_CODEX_PROVIDER);
-    expect(models.map((model) => model.id)).toEqual(
-      expect.arrayContaining([
-        "gpt-6-astra",
-        "gpt-6-luna",
-        "gpt-6-sol",
-        "gpt-5.6-luna",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-      ])
-    );
+  it("does not advertise a built-in catalog before remote discovery", async () => {
+    const provider = createOpenAICodexModelProvider();
+    expect(openAICodexModelCatalog(provider)).toEqual([]);
+    expect(await provider.refreshCatalog()).toBe(false);
   });
 });

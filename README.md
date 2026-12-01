@@ -63,9 +63,9 @@ Automatic model fallback is off by default. DSH 0.2.2-rc.5 fixes the model for e
 
 ## Model catalog
 
-When signed in, the plugin refreshes the account’s model catalog from the Codex subscription endpoint. It uses the account’s names, input modalities, reasoning levels, default context windows, and capability flags for Responses Lite and reasoning updates. The online snapshot stays in memory and is scoped to the account. When unavailable, the plugin uses the Codex CLI/Desktop `models_cache.json` or the bundled pi-ai catalog. The local search order is `DSH_CODEX_MODELS_CACHE`, `CODEX_HOME/models_cache.json`, then `~/.codex/models_cache.json`.
+When signed in, the plugin fetches the account’s catalog from the Codex subscription endpoint. It reads the latest stable Codex CLI release tag from GitHub to set `client_version`. Models and capabilities come from that endpoint. The last successful catalog is cached in memory for the active account.
 
-Saved model selections are preserved. Enable newly discovered models in the settings below; a temporarily unavailable cache does not delete saved model IDs. Newly discovered models without bundled pricing use a zero cost estimate, which does not mean the model is free.
+Saved model selections are preserved through temporary catalog failures. Subscription model prices are unavailable from this endpoint, so the token-cost estimate is zero.
 
 By default, the model picker advertises the complete `openai-codex` catalog. Open **Settings → OpenAI Codex** and use the model checkboxes to choose which entries remain visible. The selection is live and durable; dsh refreshes the Web and TUI model directories after it changes.
 
@@ -83,15 +83,9 @@ The checkboxes and `models` setting control discovery only. A hidden model alrea
 
 ## Context window
 
-Open **Settings → OpenAI Codex → Context window** to override the client-side capacity in K tokens. For example, enter `512` for 512,000 tokens. Leave the field empty to restore each model's pi-ai catalog default. The saved value applies to every Codex model on its next request and is shown by `/codex config`; an open conversation's meter refreshes after that request.
+Edit the context window in each row of **Settings → OpenAI Codex → Models shown in the selector**. Enter `512` for 512,000 tokens. Press Enter or leave the field to save. Clear it to restore the default. Terra defaults to 500K, Luna to 300K, and Daybreak, Astra, Sol, and other models to 1M. Existing global `contextWindow` values remain a fallback for rows without a manual override.
 
-The initial value can also be seeded in exact tokens:
-
-```yaml
-- id: llm-openai-codex
-  config:
-    contextWindow: 512000
-```
+The first group contains the newest model in each suffix family, followed by Daybreak models and the remaining models in descending slug order.
 
 This mirrors Codex CLI's `model_context_window` concept on the Harness side; no context-window field is sent to the Responses endpoint. The resolved capacity drives dsh's context meter, overflow classification, output-token clamping, and automatic-compaction threshold. A smaller value compacts earlier. A larger value does not increase the backend model's real capacity, so unsupported values can still end in a provider overflow error.
 
@@ -121,7 +115,7 @@ The Settings page selects `gpt-image-2` (the current Codex default), `gpt-image-
 
 `read_image` stores validated bytes as a dsh attachment before returning the actual image block. Local paths are delegated unchanged to Harness, including its configured filesystem and sandbox behavior. The URL extension bounds redirects and bytes, rejects credentials embedded in URLs, rejects local/private/special network targets, and pins each validated public address across the corresponding HTTP hop.
 
-For an eligible Codex GPT conversation, the Web composer also exposes a session-local Fast Mode switch. Enabling it adds the provider's priority service tier only to that conversation; it does not change saved model settings. A neighboring quota bar shows the weekly limit and reset time, and refreshes when Responses HTTP headers or WebSocket events deliver updated limits. The Settings page also has a **Force 1.5× speed by default** switch (off by default) that applies Fast Mode to every conversation without the per-conversation toggle; quota is consumed faster while it is on.
+For an eligible Codex GPT conversation, the Web composer also exposes a session-local Fast Mode switch. For models that advertise Fast in the remote catalog, the switch sends `service_tier: "priority"` with the matching routing hint. A neighboring quota bar shows the weekly limit and reset time, and refreshes when Responses HTTP headers or WebSocket events deliver updated limits. The **Force 1.5× speed by default** setting is off by default. When enabled, requests for supported models use Fast Mode and consume quota faster.
 
 ## Search
 
@@ -149,14 +143,16 @@ dsh-codex 0.3.0 no longer writes the retired `web/openai-codex-search-llm-reques
 
 Affected users should follow the **[historical Session repair guide](docs/session-repair.md)**. The command is dry-run by default, preserves the source generation, and requires explicit `--apply` after dsh is stopped.
 
-## Responses API experiments
+## Responses API settings
 
-The Settings page provides two Codex-only switches. Both are off by default:
+The Settings page offers **Reasoning summary** with Auto (default), Concise, Detailed, and None. Changes apply on the next model call in existing chats. Summary style is independent of reasoning effort.
+
+Two Codex-only switches are off by default:
 
 - **WebSocket context reuse** keeps `store: false` and can prewarm a Codex connection with `generate: false` before the first inference. While the same session keeps a reusable connection and the next request is an exact extension, it sends `previous_response_id` with only the new input. History edits, compaction, Fork, connection loss, and process restarts fall back to a full request. With the switch off, ordinary turns use SSE and always send the full Harness context.
 - **Native Responses compaction** follows Codex's current V2 flow: it sends the existing history plus a `compaction_trigger` item through `codex/responses`, retains recent client messages with the returned encrypted compaction item inside the Harness checkpoint, and restores those native items on later requests. Existing checkpoints remain readable after the switch is disabled. If V2 compaction is unavailable or fails, the same call falls back to the existing Harness model summary.
 
-The switches are independent. The default uses SSE and the text-summary path from `dsh-compaction-basic`. Ordinary Responses requests enable sequential reasoning summaries and reuse the routing token within a turn when the backend supplies one. Models that advertise Responses Lite use its request format.
+The switches are independent. The default uses SSE and the text-summary path from `dsh-compaction-basic`. Responses requests ask for sequential delivery when requesting reasoning summaries and reuse the routing token within a turn when the backend supplies one. Models that advertise Responses Lite use its request format.
 
 In a running conversation, the Harness model picker applies changes to the next model step. On supported Codex models, effort changes are recorded as `configuration_update` input items while the request retains the original effort for cache reuse. A generation already in progress completes at its existing effort.
 

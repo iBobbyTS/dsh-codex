@@ -2,13 +2,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as OpenAICodex from '../src/index.ts'
+import { remoteModelReply } from './remote-model-fixture.ts'
 
 let root: string | undefined
 let context: Context | undefined
@@ -18,11 +19,22 @@ afterEach(async () => {
   context = undefined
   if (root !== undefined) await rm(root, { recursive: true, force: true })
   root = undefined
+  vi.unstubAllGlobals()
 })
 
 describe('OpenAI Codex real composition', () => {
   it('loads through the Loader, exposes the catalog, and unregisters on disposal', async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-openai-codex-loader-'))
+    const credentials = new OpenAICodex.OpenAICodexCredentialStore(join(root, 'auth.json'))
+    await credentials.modify(OpenAICodex.OPENAI_CODEX_PROVIDER, async () => ({
+      type: 'oauth', accountId: 'test-account', access: 'test-access',
+      refresh: 'test-refresh', expires: Date.now() + 3_600_000,
+    }))
+    vi.stubGlobal('fetch', async (input: URL | Request | string) => {
+      const reply = remoteModelReply(input)
+      if (reply === undefined) throw new Error(`Unexpected catalog request: ${input}`)
+      return reply
+    })
     const configPath = join(root, 'cordis.yml')
     await writeFile(configPath, [
       '- id: llm',
@@ -32,7 +44,9 @@ describe('OpenAI Codex real composition', () => {
       '- id: llm-openai-codex',
       '  name: dsh-codex',
       '  config:',
-      '    contextWindow: 512000',
+      `    credentialFile: ${JSON.stringify(credentials.filename)}`,
+      '    modelContextWindows:',
+      '      gpt-5.6-luna: 512000',
       '    models:',
       '      - gpt-5.6-luna',
       '      - gpt-5.6-terra',
@@ -64,7 +78,7 @@ describe('OpenAI Codex real composition', () => {
 
     expect(ctx.llm.listProviders()).toEqual([{ id: 'openai-codex', name: 'OpenAI Codex' }])
     const models = await ctx.llm.listModels('openai-codex')
-    expect(models.map(model => model.id)).toEqual(['gpt-5.6-terra', 'gpt-5.6-luna'])
+    expect(models.map(model => model.id)).toEqual(['gpt-5.6-luna', 'gpt-5.6-terra'])
     await expect(ctx.llm.resolveModelInfo('openai-codex', 'gpt-5.6-luna')).resolves.toMatchObject({
       context: { contextWindow: 512_000 },
     })

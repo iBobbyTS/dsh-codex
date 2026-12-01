@@ -227,6 +227,7 @@ describe("UI-neutral command with optional dsh-tui completion", () => {
       "contextWindow",
       "fastModeDefault",
       "automaticModelFallback",
+      "reasoningSummary",
       "useWebSocketContextReuse",
       "useNativeCompaction",
       "proxyMode",

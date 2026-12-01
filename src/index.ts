@@ -32,6 +32,8 @@ import { installWebRunPolicy } from "./web-run-policy.ts";
 import { WebRunReadiness } from "./web-run-readiness.ts";
 import { getOpenAICodexModelCapabilities } from "./model-catalog.ts";
 import { installReasoningUpdates } from "./reasoning-updates.ts";
+import { DEFAULT_REASONING_SUMMARY, REASONING_SUMMARIES } from "./reasoning-summary.ts";
+import type { ReasoningSummary } from "./reasoning-summary.ts";
 import { installOpenAICodexModelFallback } from "./model-fallback.ts";
 import { assertNoOpenAICodexProviderConflict } from "./doctor.ts";
 import {
@@ -187,6 +189,8 @@ export interface Config {
   models?: string[];
   /** Client-side model context capacity in tokens; omitted to keep provider defaults. */
   contextWindow?: number | null;
+  /** Per-model context capacities in tokens. */
+  modelContextWindows?: Record<string, number | null>;
   /** Model used for auxiliary standalone searches. */
   searchModel?: string;
   /** Enable the Codex web_run tool when the account can authenticate. */
@@ -203,6 +207,8 @@ export interface Config {
   shareImagegenWithOtherModels?: boolean;
   /** GPT Image backend used by imagegen. */
   imageGenerationModel?: OpenAICodexImageModel;
+  /** Summary style for new Codex model requests. */
+  reasoningSummary?: ReasoningSummary;
   /** Reuse matching Codex context through the session's WebSocket connection. */
   useWebSocketContextReuse?: boolean;
   /** Use Codex V2 Responses compaction for Harness compaction calls. */
@@ -217,6 +223,12 @@ export interface Config {
   proxyUrl?: string;
 }
 
+type ModelContextWindows = Record<string, number | null>;
+const modelContextWindowsSchema: z<ModelContextWindows, ModelContextWindows, "volatile-defined"> =
+  z.dict(z.union([z.const(null), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]))
+    .default({})
+    .volatile();
+
 export const Config = z.object({
   credentialFile: z.union([z.const(undefined), z.string()]),
   models: z.union([z.const(undefined), z.array(z.string())]).volatile(),
@@ -224,6 +236,7 @@ export const Config = z.object({
     z.const(null),
     z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
   ]).default(null).volatile(),
+  modelContextWindows: modelContextWindowsSchema,
   searchModel: z.string().default(DEFAULT_OPENAI_CODEX_SEARCH_MODEL),
   useCodexSearch: z.boolean().default(DEFAULT_SEARCH_PREFERENCES.useCodexSearch).volatile(),
   searchMode: z
@@ -246,6 +259,7 @@ export const Config = z.object({
     ])
     .default(DEFAULT_OPENAI_CODEX_IMAGE_MODEL)
     .volatile(),
+  reasoningSummary: z.union(REASONING_SUMMARIES).default(DEFAULT_REASONING_SUMMARY).volatile(),
   useWebSocketContextReuse: z.boolean().default(false).volatile(),
   useNativeCompaction: z.boolean().default(false).volatile(),
   fastModeDefault: z.boolean().default(false).volatile(),
@@ -292,10 +306,12 @@ export function apply(ctx: Context, config: Config): void {
   const livePreferences = () => ({
     models: liveValue(config.models, undefined),
     contextWindow: liveValue(config.contextWindow, null),
+    modelContextWindows: liveValue(config.modelContextWindows, undefined),
     modifyReadImage: liveValue(config.modifyReadImage, true),
     useCodexSearch: liveValue(config.useCodexSearch, DEFAULT_SEARCH_PREFERENCES.useCodexSearch),
     shareImagegenWithOtherModels: liveValue(config.shareImagegenWithOtherModels, true),
     imageGenerationModel: liveValue(config.imageGenerationModel, DEFAULT_OPENAI_CODEX_IMAGE_MODEL),
+    reasoningSummary: liveValue(config.reasoningSummary, DEFAULT_REASONING_SUMMARY),
     useWebSocketContextReuse: liveValue(config.useWebSocketContextReuse, false),
     useNativeCompaction: liveValue(config.useNativeCompaction, false),
     fastModeDefault: liveValue(config.fastModeDefault, false),
@@ -336,6 +352,7 @@ export function apply(ctx: Context, config: Config): void {
   });
   ctx.on("loader/volatile-update", () => {
     service.refreshSettings(livePreferences());
+    announceCatalog();
   });
   const turns = new Map<string, string>();
   ctx.on('agent/pre-step', ({ agent, turn, modelSelection }, next) => {
@@ -362,6 +379,7 @@ export function apply(ctx: Context, config: Config): void {
     modelProvider,
     {
       refreshCatalog,
+      modelContextWindows: () => imageTools.modelContextWindows(),
       getTurnId: sessionId => turns.get(sessionId),
       getWebSocketDispatcher: service.proxy.webSocketDispatcher,
       onResponseHeaders: (headers, accountId) => { void service.observeResponseHeaders(headers, accountId); },
@@ -406,7 +424,8 @@ export function apply(ctx: Context, config: Config): void {
       imageTools,
       service,
       service.proxy.fetch,
-      () => service.proxy.apply()
+      () => service.proxy.apply(),
+      refreshCatalog,
     )
   );
   ctx.inject(["tools", "fs", "attachments"], (toolCtx) => {

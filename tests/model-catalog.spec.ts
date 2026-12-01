@@ -1,148 +1,73 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { OpenAICodexModelCatalog, mergeOpenAICodexModels, openAICodexModelsCachePath } from "../src/model-catalog.ts";
-import { createOpenAICodexAdapter, createOpenAICodexModelProvider, openAICodexModelCatalog } from "../src/adapter.ts";
-import { ImageToolPolicy } from "../src/tool-policy.ts";
+import { describe, expect, it } from "vitest";
+import { createOpenAICodexAdapter } from "../src/adapter.ts";
+import { parseOpenAICodexModels } from "../src/model-catalog.ts";
 import { OpenAICodexCredentialStore } from "../src/store.ts";
 
-const bundled = openaiCodexProvider().getModels();
-const availableBundled = mergeOpenAICodexModels(bundled, undefined);
-const astra = {
-  slug: "gpt-6-astra", display_name: "GPT-6-Astra", visibility: "list",
-  context_window: 272_000, max_context_window: 872_000,
-  input_modalities: ["text", "image"],
-  supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "max" }],
-};
-const directories: string[] = [];
-function cacheFile() {
-  const directory = mkdtempSync(join(tmpdir(), "dsh-codex-models-"));
-  directories.push(directory);
-  return join(directory, "models_cache.json");
+function catalog(...slugs: string[]) {
+  return parseOpenAICodexModels({
+    models: slugs.map(slug => ({ slug, visibility: "list", display_name: "Remote name" })),
+  });
 }
-function writeCache(filename: string, models: unknown[]) {
-  writeFileSync(filename, JSON.stringify({ models }));
-}
-afterEach(() => {
-  vi.unstubAllEnvs();
-  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
-});
 
-describe("Codex model discovery", () => {
-  it("imports new models and capacities without inheriting another model's pricing or endpoint", () => {
-    const models = mergeOpenAICodexModels(bundled, { models: [
-      { ...astra, baseUrl: "https://untrusted.invalid", headers: { Authorization: "untrusted" } },
-      { ...astra, slug: "gpt-future-model", input_modalities: ["text"] },
+describe("Codex model catalog", () => {
+  it("ranks the newest family members before Daybreak and descending older models", () => {
+    const models = catalog("gpt-5.5", "gpt-6.2-astra", "daybreak-2", "gpt-6-luna",
+      "gpt-6.1-terra", "gpt-6.10-astra", "daybreak-10", "gpt-6.2-sol",
+      "gpt-5.6-luna", "gpt-6.1-sol");
+    expect(models.map(model => model.id)).toEqual([
+      "gpt-6.10-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna",
+      "daybreak-10", "daybreak-2", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-5.6-luna", "gpt-5.5",
+    ]);
+  });
+
+  it("applies display names and default windows by slug", () => {
+    const models = catalog("daybreak-vision-pro", "gpt-6.2-astra", "gpt-6.2-sol",
+      "gpt-6.1-terra", "gpt-6-luna", "gpt-5.5").map(({ id, name, contextWindow }) => [id, name, contextWindow]);
+    expect(models).toEqual([
+      ["gpt-6.2-astra", "GPT 6.2 Astra", 1_000_000],
+      ["gpt-6.2-sol", "GPT 6.2 Sol", 1_000_000],
+      ["gpt-6.1-terra", "GPT 6.1 Terra", 500_000],
+      ["gpt-6-luna", "GPT 6 Luna", 300_000],
+      ["daybreak-vision-pro", "Daybreak Vision Pro", 1_000_000],
+      ["gpt-5.5", "Remote name", 1_000_000],
+    ]);
+  });
+
+  it("filters non-chat, invalid and duplicate entries and only reads recognized metadata", () => {
+    const model = { slug: "gpt-6-astra", visibility: "list", context_window: 272_000 };
+    const models = parseOpenAICodexModels({ models: [
+      null, { ...model, slug: "hidden", visibility: "hide" },
+      { ...model, slug: "invalid slash/" },
+      { ...model, slug: "image-only", input_modalities: ["image"] },
+      { ...model, slug: "gpt-reserve" },
+      { ...model, baseUrl: "https://untrusted.invalid", headers: { Authorization: "untrusted" },
+        supported_reasoning_levels: [{ effort: "low" }, { effort: "max" }] },
+      { ...model, max_output_tokens: 9_999 },
     ] });
-    const astraModel = models.find((model) => model.id === "gpt-6-astra");
-    expect(astraModel).toMatchObject({
-      id: "gpt-6-astra", name: "GPT-6-Astra", contextWindow: 272_000,
-      maxTokens: 128_000, input: ["text", "image"],
-      baseUrl: "https://chatgpt.com/backend-api", provider: "openai-codex",
+    expect(models).toHaveLength(1);
+    expect(models[0]).toMatchObject({
+      id: "gpt-6-astra", contextWindow: 1_000_000, maxTokens: 128_000,
+      baseUrl: "https://chatgpt.com/backend-api",
       thinkingLevelMap: { minimal: "low", medium: null, max: "max" },
     });
-    expect(astraModel?.cost).toEqual(bundled.find(model => model.id === "gpt-6-astra")?.cost);
-    expect(astraModel?.headers).toBeUndefined();
-    expect(models.find((model) => model.id === "gpt-future-model"))
-      .toMatchObject({
-        id: "gpt-future-model", input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      });
-    expect(models.slice(0, availableBundled.length).map((model) => model.id))
-      .toEqual(availableBundled.map((model) => model.id));
-    expect(models.slice(availableBundled.length).map((model) => model.id))
-      .toEqual(["gpt-future-model"]);
+    expect(models[0]?.headers).toBeUndefined();
   });
 
-  it("ignores hidden, malformed, and duplicate entries and preserves known model prices", () => {
-    const models = mergeOpenAICodexModels(bundled, { models: [
-      null, { ...astra, slug: "hidden", visibility: "hide" },
-      { ...astra, slug: "invalid", context_window: -1 },
-      { ...astra, slug: "image-only", input_modalities: ["image"] },
-      { ...astra, slug: "gpt-5.6-sol" },
-      { ...astra, slug: "gpt-5.6-sol", context_window: 999 },
-    ] });
-    expect(models).toHaveLength(availableBundled.length);
-    const sol = models.find((model) => model.id === "gpt-5.6-sol");
-    expect(sol?.contextWindow).toBe(272_000);
-    expect(sol?.cost).toEqual(availableBundled.find(model => model.id === "gpt-5.6-sol")?.cost);
-  });
-
-  it("keeps the curated model order and appends unknown cache entries stably", () => {
-    const filename = cacheFile();
-    vi.stubEnv("DSH_CODEX_MODELS_CACHE", filename);
-    writeCache(filename, [
-      astra,
-      { ...astra, slug: "gpt-5.6-sol" },
-      { ...astra, slug: "gpt-future-b" },
-      { ...astra, slug: "gpt-5.6-terra" },
-      { ...astra, slug: "gpt-5.6-luna" },
-      { ...astra, slug: "gpt-5.5" },
-      { ...astra, slug: "gpt-future-a" },
-    ]);
-
-    const ids = createOpenAICodexModelProvider().getModels().map((model) => model.id);
-    expect(ids.slice(0, 7)).toEqual([
-      "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
-    ]);
-    expect(ids.slice(-3)).toEqual(["gpt-future-b", "gpt-future-a", "gpt-reserve"]);
-  });
-
-  it("uses explicit cache paths before CODEX_HOME and the user default", () => {
-    vi.stubEnv("DSH_CODEX_MODELS_CACHE", "");
-    vi.stubEnv("CODEX_HOME", join(tmpdir(), "custom codex"));
-    expect(openAICodexModelsCachePath()).toBe(join(tmpdir(), "custom codex", "models_cache.json"));
-    vi.stubEnv("DSH_CODEX_MODELS_CACHE", join(tmpdir(), "custom cache.json"));
-    expect(openAICodexModelsCachePath()).toBe(join(tmpdir(), "custom cache.json"));
-  });
-
-  it("reloads replacements while retaining the last usable snapshot during missing or corrupt writes", () => {
-    const filename = cacheFile();
-    const catalog = new OpenAICodexModelCatalog(availableBundled, filename);
-    expect(catalog.getModels()).toBe(availableBundled);
-    writeFileSync(filename, '\uFEFF' + JSON.stringify({ models: [astra] }));
-    const first = catalog.getModels();
-    expect(first.find((model) => model.id === "gpt-6-astra")?.contextWindow)
-      .toBe(272_000);
-    expect(catalog.getModels()).toBe(first);
-    writeFileSync(filename, "{");
-    expect(catalog.getModels()).toBe(first);
-    writeCache(filename, []);
-    expect(catalog.getModels()).toBe(first);
-    rmSync(filename);
-    expect(catalog.getModels()).toBe(first);
-    writeCache(filename, [{ ...astra, context_window: 512_000 }]);
-    expect(catalog.getModels().find((model) => model.id === "gpt-6-astra")?.contextWindow)
-      .toBe(512_000);
-    expect(first.find((model) => model.id === "gpt-6-astra")?.contextWindow)
-      .toBe(272_000);
-  });
-
-  it("shares updates between settings and actual request resolution without changing prepared calls", async () => {
-    const filename = cacheFile();
-    vi.stubEnv("DSH_CODEX_MODELS_CACHE", filename);
-    writeCache(filename, [astra]);
-    const provider = createOpenAICodexModelProvider();
-    const policy = new ImageToolPolicy(
-      { models: ["gpt-6-astra", "gpt-future-model"] },
-      () => openAICodexModelCatalog(provider)
-    );
+  it("applies per-model overrides to new calls without changing prepared calls", async () => {
+    const models = catalog("gpt-6-astra", "gpt-6.1-terra");
+    const provider = { ...openaiCodexProvider(), getModels: () => models };
+    let windows: Record<string, number> = {};
     const adapter = createOpenAICodexAdapter(
-      new OpenAICodexCredentialStore(join(filename, "..", "auth.json")), () => undefined,
-      () => ({ useWebSocketContextReuse: false, useNativeCompaction: false }),
-      undefined, () => policy.modelCatalogSnapshot().models,
-      undefined, undefined, undefined, provider
+      new OpenAICodexCredentialStore(), () => undefined,
+      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
+      undefined, undefined, undefined, undefined, undefined, provider,
+      { modelContextWindows: () => windows }
     );
     const first = await adapter.prepareCall("openai-codex", "gpt-6-astra");
-    expect(first.model.context?.contextWindow).toBe(272_000);
-    expect(policy.modelCatalogSnapshot().models).toEqual(["gpt-6-astra"]);
-    writeCache(filename, [{ ...astra, context_window: 512_000 }, { ...astra, slug: "gpt-future-model" }]);
-    expect(policy.modelCatalogSnapshot().models).toEqual(["gpt-6-astra", "gpt-future-model"]);
-    expect((await adapter.listModels("openai-codex")).map(model => model.id)).toEqual(["gpt-6-astra", "gpt-future-model"]);
-    expect((await adapter.resolveModel("openai-codex", "gpt-future-model")).context?.contextWindow).toBe(272_000);
-    expect((await adapter.prepareCall("openai-codex", "gpt-6-astra")).model.context?.contextWindow).toBe(512_000);
-    expect(first.model.context?.contextWindow).toBe(272_000);
+    windows = { "gpt-6-astra": 750_000 };
+    expect((await adapter.resolveModel("openai-codex", "gpt-6-astra")).context?.contextWindow).toBe(750_000);
+    expect((await adapter.resolveModel("openai-codex", "gpt-6.1-terra")).context?.contextWindow).toBe(500_000);
+    expect(first.model.context?.contextWindow).toBe(1_000_000);
   });
 });

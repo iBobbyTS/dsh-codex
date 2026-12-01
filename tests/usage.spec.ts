@@ -83,6 +83,7 @@ function usageService(credentials: OpenAICodexCredentialStore, onAccountChanged?
     modifyReadImage: true,
     shareImagegenWithOtherModels: true,
     imageGenerationModel: 'gpt-image-2',
+    reasoningSummary: 'auto',
     useWebSocketContextReuse: false,
     useNativeCompaction: false,
     contextWindow: null,

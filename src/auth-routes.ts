@@ -44,6 +44,7 @@ import type {
 } from "./tool-policy.ts";
 import type { ProxyPreferences } from "./proxy.ts";
 import { isOpenAICodexImageModel } from "./image-model.ts";
+import { isReasoningSummary } from "./reasoning-summary.ts";
 
 export {
   OPENAI_CODEX_AUTH_CANCEL_PATH,
@@ -57,7 +58,7 @@ export { OPENAI_CODEX_FAST_MODE_PATH } from "./fast-mode-paths.ts";
 /** Plugin-owned image-tool preference endpoint consumed by its browser half. */
 export const OPENAI_CODEX_IMAGE_TOOL_SETTINGS_PATH =
   "/plugins/dsh-openai-codex/image-tools";
-/** Plugin-owned Responses API experiment endpoint consumed by its browser half. */
+/** Plugin-owned Responses API preference endpoint consumed by its browser half. */
 export const OPENAI_CODEX_RESPONSE_API_SETTINGS_PATH =
   "/plugins/dsh-openai-codex/response-api";
 /** Plugin-owned model discovery preference endpoint consumed by its browser half. */
@@ -693,6 +694,7 @@ function responseApiPatch(
   value: Record<string, unknown>
 ): Partial<ResponseApiPreferences> {
   const allowed = new Set<keyof ResponseApiPreferences>([
+    "reasoningSummary",
     "useWebSocketContextReuse",
     "useNativeCompaction",
   ]);
@@ -704,11 +706,17 @@ function responseApiPatch(
     throw new TypeError("request contains an unknown Responses API setting");
   }
   const patch: Partial<ResponseApiPreferences> = {};
-  for (const key of allowed) {
+  for (const key of ["useWebSocketContextReuse", "useNativeCompaction"] as const) {
     if (value[key] === undefined) continue;
     if (typeof value[key] !== "boolean")
       throw new TypeError(`${key} must be a boolean`);
     patch[key] = value[key];
+  }
+  if (value["reasoningSummary"] !== undefined) {
+    if (!isReasoningSummary(value["reasoningSummary"])) {
+      throw new TypeError("reasoningSummary must be auto, concise, detailed, or none");
+    }
+    patch.reasoningSummary = value["reasoningSummary"];
   }
   return patch;
 }
@@ -747,17 +755,30 @@ function contextWindowPatch(
 function modelCatalogPatch(
   value: Record<string, unknown>
 ): Partial<ModelCatalogPreferences> {
-  if (Object.keys(value).some((key) => key !== "models")) {
+  if (Object.keys(value).some((key) => key !== "models" && key !== "modelContextWindow")) {
     throw new TypeError("request contains an unknown model setting");
   }
+  const patch: Partial<ModelCatalogPreferences> = {};
   const models = value["models"];
-  if (
-    !Array.isArray(models) ||
-    models.some((model) => typeof model !== "string")
-  ) {
-    throw new TypeError("models must be an array of strings");
+  if (models !== undefined) {
+    if (!Array.isArray(models) || models.some((model) => typeof model !== "string")) {
+      throw new TypeError("models must be an array of strings");
+    }
+    patch.models = models;
   }
-  return { models };
+  const window = value["modelContextWindow"];
+  if (window !== undefined) {
+    if (typeof window !== "object" || window === null || Array.isArray(window)) {
+      throw new TypeError("modelContextWindow must be an object");
+    }
+    const { id, tokens } = window as Record<string, unknown>;
+    if (typeof id !== "string" || (tokens !== null &&
+      (typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens <= 0))) {
+      throw new TypeError("modelContextWindow requires a model id and a positive token count or null");
+    }
+    patch.modelContextWindow = { id, tokens };
+  }
+  return patch;
 }
 
 function fastModeSettingsPatch(
@@ -859,7 +880,8 @@ export function registerOpenAICodexAuthRoutes(
   imageTools?: ImageToolPolicy,
   proxySettings?: ProxySettingsController,
   requestFetch?: typeof globalThis.fetch,
-  beforeNetworkRequest?: () => Promise<void>
+  beforeNetworkRequest?: () => Promise<void>,
+  refreshCatalog?: () => Promise<void>,
 ): void {
   const auth = new OpenAICodexWebAuth(store, {
     ...(requestFetch === undefined ? {} : { requestFetch }),
@@ -1137,8 +1159,10 @@ export function registerOpenAICodexAuthRoutes(
               path: OPENAI_CODEX_MODEL_CATALOG_SETTINGS_PATH,
               handler: async (req, res) => {
                 if (!(await authorize(req, res))) return;
-                if (req.method === "GET")
+                if (req.method === "GET") {
+                  await refreshCatalog?.();
                   return json(res, 200, imageTools.modelCatalogSnapshot());
+                }
                 if (req.method !== "POST")
                   return json(res, 405, { error: "method not allowed" });
                 try {

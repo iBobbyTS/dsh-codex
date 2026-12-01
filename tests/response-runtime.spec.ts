@@ -1,13 +1,18 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createAssistantMessageEventStream, normalizeContext } from '@earendil-works/pi-ai'
-import type { Message, SimpleStreamOptions } from '@earendil-works/pi-ai'
+import type { Api, Message, Model, SimpleStreamOptions } from '@earendil-works/pi-ai'
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex'
 import type { WebSocket } from 'undici'
+import { withOpenAICodexFastMode } from '../src/adapter.ts'
+import { FastModeRegistry } from '../src/fast-mode.ts'
 import { OPENAI_CODEX_RESPONSES_URL, OpenAICodexResponseRuntime } from '../src/responses.ts'
 import type { OpenAICodexResponseRuntimeOptions } from '../src/responses.ts'
+import type { ReasoningSummary } from '../src/reasoning-summary.ts'
+import { parseOpenAICodexModels } from '../src/model-catalog.ts'
 
 function runtimeHarness(initialReuse: boolean, fetch?: typeof globalThis.fetch, runtimeOptions?: OpenAICodexResponseRuntimeOptions) {
   let received: SimpleStreamOptions | undefined
+  let reasoningSummary: ReasoningSummary = 'auto'
   const base = openaiCodexProvider()
   const provider = {
     ...base,
@@ -17,17 +22,18 @@ function runtimeHarness(initialReuse: boolean, fetch?: typeof globalThis.fetch, 
     },
   } satisfies typeof base
   const runtime = new OpenAICodexResponseRuntime(() => ({
-    useWebSocketContextReuse: initialReuse, useNativeCompaction: false,
+    reasoningSummary, useWebSocketContextReuse: initialReuse, useNativeCompaction: false,
   }), fetch, runtimeOptions)
   const wrapped = runtime.wrap(provider)
-  const model = base.getModels().find(candidate => candidate.id === 'gpt-5.6-sol') ?? base.getModels()[0]
-  if (model === undefined) throw new Error('Codex provider has no test model')
-  const call = (sessionId: string): SimpleStreamOptions => {
-    wrapped.streamSimple(model, normalizeContext({ messages: [] }), { sessionId })
+  const [fallbackModel] = base.getModels()
+  if (fallbackModel === undefined) throw new Error('Codex provider has no test model')
+  const model = base.getModels().find(candidate => candidate.id === 'gpt-5.6-sol') ?? fallbackModel
+  const call = (sessionId: string, selectedModel: Model<Api> = model): SimpleStreamOptions => {
+    wrapped.streamSimple(selectedModel, normalizeContext({ messages: [] }), { sessionId })
     if (received === undefined) throw new Error('Missing provider options')
     return received
   }
-  return { runtime, model, call }
+  return { runtime, model, call, setSummary: (summary: ReasoningSummary) => { reasoningSummary = summary } }
 }
 
 function requestInit(account = 'account-a'): RequestInit {
@@ -38,12 +44,50 @@ function requestInit(account = 'account-a'): RequestInit {
 }
 
 describe('Codex Responses HTTP integration', () => {
-  it('keeps the ordinary store:false payload unchanged', async () => {
+  it('keeps the store:false payload unchanged for a model without reasoning', async () => {
     const harness = runtimeHarness(false)
-    const options = harness.call('session-sse')
-    const transformed = await options.onPayload?.({ store: false, input: [] }, harness.model)
+    const model = { ...harness.model, reasoning: false }
+    const options = harness.call('session-sse', model)
+    const transformed = await options.onPayload?.({ store: false, input: [] }, model)
     expect(options.transport).toBe('sse')
     expect(transformed).toEqual({ store: false, input: [] })
+  })
+
+  it('applies each new summary choice to the next request of the same session', async () => {
+    const harness = runtimeHarness(false)
+    const payload = {
+      reasoning: { effort: 'high', summary: 'auto' },
+      include: ['reasoning.encrypted_content'],
+      prompt_cache_key: 'session-sse',
+    }
+    const first = harness.call('session-sse')
+    harness.setSummary('concise')
+    expect(await first.onPayload?.(payload, harness.model)).toMatchObject({ reasoning: { summary: 'auto' } })
+
+    for (const summary of ['concise', 'detailed', 'none'] as const) {
+      harness.setSummary(summary)
+      const options = harness.call('session-sse')
+      expect(await options.onPayload?.(payload, harness.model)).toEqual({
+        include: payload.include,
+        prompt_cache_key: payload.prompt_cache_key,
+        reasoning: summary === 'none' ? { effort: 'high' } : { effort: 'high', summary },
+        ...summary === 'none' ? {} : { stream_options: { reasoning_summary_delivery: 'sequential_cutoff' } },
+      })
+    }
+  })
+
+  it('omits summary and its delivery option when the catalog disables the parameter', async () => {
+    const harness = runtimeHarness(false)
+    harness.setSummary('detailed')
+    const [model] = parseOpenAICodexModels({ models: [{
+      slug: 'gpt-5.6-sol', visibility: 'list', supports_reasoning_summary_parameter: false,
+    }] })
+    if (!model) throw new Error('Expected an eligible catalog model')
+    const options = harness.call('session-sse', model)
+    expect(await options.onPayload?.({
+      reasoning: { effort: 'high', summary: 'auto' },
+      stream_options: { reasoning_summary_delivery: 'sequential_cutoff' },
+    }, model)).toEqual({ reasoning: { effort: 'high' } })
   })
 
   it('keeps Harness compaction calls off the conversation WebSocket chain', async () => {
@@ -160,14 +204,17 @@ const assistantEvents = [
 
 function socketHarness(respond: ConstructorParameters<typeof FakeSocket>[0]) {
   const sockets: FakeSocket[] = []
+  const handshakeHeaders: Headers[] = []
+  const fastMode = new FastModeRegistry()
   let turn = 'turn-a'
   const onResponseHeaders = vi.fn()
   const onWebSocketEvent = vi.fn()
   const fallback = vi.fn<typeof globalThis.fetch>(async () => new Response(assistantEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join('')))
-  const runtime = new OpenAICodexResponseRuntime(() => ({ useWebSocketContextReuse: true, useNativeCompaction: false }), fallback, {
+  const runtime = new OpenAICodexResponseRuntime(() => ({ reasoningSummary: 'auto', useWebSocketContextReuse: true, useNativeCompaction: false }), fallback, {
     getTurnId: () => turn,
     onResponseHeaders, onWebSocketEvent,
-    connectWebSocket: (_url, _headers, onUpgrade) => {
+    connectWebSocket: (_url, headers, onUpgrade) => {
+      handshakeHeaders.push(headers)
       const socket = new FakeSocket(respond)
       sockets.push(socket)
       onUpgrade(new Headers({ 'x-codex-primary-used-percent': '20' }))
@@ -175,12 +222,20 @@ function socketHarness(respond: ConstructorParameters<typeof FakeSocket>[0]) {
     },
   })
   const base = openaiCodexProvider()
-  const provider = runtime.wrap(base)
-  const model = base.getModels().find(item => item.id === 'gpt-5.6-sol') ?? base.getModels()[0]!
+  const provider = withOpenAICodexFastMode(runtime.wrap(base), fastMode)
+  const model = {
+    ...(base.getModels().find(item => item.id === 'gpt-5.6-sol') ?? base.getModels()[0]!),
+    codex: { serviceTiers: ['priority'] },
+  }
   const stream = (continuation: Message[] = []) => provider.streamSimple(model, normalizeContext({
     messages: [{ role: 'user', content: 'hi', timestamp: 1 }, ...continuation],
   }), { apiKey: accessToken(), sessionId: 'session-ws', maxRetries: 0 })
-  return { runtime, sockets, onResponseHeaders, onWebSocketEvent, fallback, stream, nextTurn: () => { turn = 'turn-b' } }
+  return {
+    runtime, sockets, handshakeHeaders, onResponseHeaders, onWebSocketEvent, fallback, stream,
+    nextTurn: () => { turn = 'turn-b' },
+    setFastMode: (enabled: boolean) => fastMode.set('session-ws', enabled),
+    modelId: model.id,
+  }
 }
 
 describe('Codex Responses WebSocket integration', () => {
@@ -246,6 +301,37 @@ describe('Codex Responses WebSocket integration', () => {
       await expect(harness.stream().result()).resolves.toMatchObject({ stopReason: 'stop' })
       expect(harness.fallback).toHaveBeenCalledOnce()
       expect(harness.sockets[0]?.outgoing).toHaveLength(1)
+      expect(new Headers(harness.fallback.mock.calls[0]?.[1]?.headers).get('x-codex-routing-hint'))
+        .toBe(`model=${harness.modelId}`)
+    } finally {
+      harness.runtime.dispose()
+    }
+  })
+
+  it('uses an advisory tier on the handshake and resends full input with the same cache key after switching', async () => {
+    const harness = socketHarness(payload => payload['generate'] === false
+      ? [{ type: 'response.completed', response: { id: 'resp_warm' } }]
+      : assistantEvents)
+    try {
+      harness.setFastMode(true)
+      const previous = await harness.stream().result()
+      expect(harness.handshakeHeaders[0]?.get('x-codex-routing-hint')).toBe(`model=${harness.modelId};tier=priority`)
+      expect(harness.sockets[0]?.outgoing).toMatchObject([
+        { service_tier: 'priority', generate: false, prompt_cache_key: 'session-ws' },
+        { service_tier: 'priority', previous_response_id: 'resp_warm', prompt_cache_key: 'session-ws' },
+      ])
+
+      harness.nextTurn()
+      harness.setFastMode(false)
+      await expect(harness.stream([previous, { role: 'user', content: 'next', timestamp: 2 }]).result())
+        .resolves.toMatchObject({ stopReason: 'stop' })
+      expect(harness.sockets).toHaveLength(1)
+      const next = harness.sockets[0]?.outgoing[2]
+      expect(next).toMatchObject({ prompt_cache_key: 'session-ws', input: expect.arrayContaining([
+        { role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+      ]) })
+      expect(next).not.toHaveProperty('previous_response_id')
+      expect(next).not.toHaveProperty('service_tier')
     } finally {
       harness.runtime.dispose()
     }

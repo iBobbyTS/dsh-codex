@@ -50,6 +50,7 @@ describe("OpenAI Codex settings model catalog", () => {
     };
     let fastModeDefault = false;
     let useCodexSearch = false;
+    let reasoningSummary = "auto";
     let automaticModelFallback = false;
     let authStatus = "signed-out";
     let proxy = { proxyMode: "off", proxyUrl: "" };
@@ -81,11 +82,14 @@ describe("OpenAI Codex settings model catalog", () => {
           }
           return json(imageTools);
         }
-        if (path.endsWith("/response-api"))
+        if (path.endsWith("/response-api")) {
+          if (init?.method === "POST") reasoningSummary = JSON.parse(String(init.body)).reasoningSummary;
           return json({
+            reasoningSummary,
             useWebSocketContextReuse: false,
             useNativeCompaction: false,
           });
+        }
         if (path.endsWith("/search-settings")) {
           if (init?.method === "POST") {
             useCodexSearch = (JSON.parse(String(init.body)) as { useCodexSearch: boolean }).useCodexSearch;
@@ -121,21 +125,17 @@ describe("OpenAI Codex settings model catalog", () => {
           }
           return json(proxy);
         }
-        if (path.endsWith("/context-window")) {
-          if (init?.method === "POST") {
-            const patch = JSON.parse(String(init.body)) as Partial<{
-              contextWindow: number | null;
-            }>;
-            if (patch.contextWindow !== undefined)
-              contextWindow = patch.contextWindow;
-          }
-          return json({ contextWindow });
-        }
         if (path.endsWith("/models")) {
-          if (init?.method === "POST")
-            selected = (JSON.parse(String(init.body)) as { models: string[] })
-              .models;
-          return json({ availableModels, models: selected });
+          if (init?.method === "POST") {
+            const patch = JSON.parse(String(init.body));
+            if (patch.models !== undefined) selected = patch.models;
+            if (patch.modelContextWindow !== undefined) contextWindow = patch.modelContextWindow.tokens;
+          }
+          return json({ availableModels: availableModels.map(model => ({
+            ...model,
+            defaultContextWindow: model.contextWindow,
+            contextWindow: model.id === "gpt-5.6-luna" && contextWindow !== null ? contextWindow : model.contextWindow,
+          })), models: selected });
         }
         throw new Error(`unexpected settings request: ${path}`);
       }
@@ -143,15 +143,24 @@ describe("OpenAI Codex settings model catalog", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<OpenAICodexSettings t={t} />);
+    const summary = screen.getByRole<HTMLSelectElement>("combobox", { name: en.reasoningSummary });
+    await waitFor(() => expect(summary.disabled).toBe(false));
+    expect([...summary.options].map(option => option.text)).toEqual(["Auto", "Concise", "Detailed", "None"]);
+    expect(summary.value).toBe("auto");
+    fireEvent.change(summary, { target: { value: "detailed" } });
+    await waitFor(() => expect(summary.value).toBe("detailed"));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/plugins/dsh-openai-codex/response-api",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ reasoningSummary: "detailed" }) }),
+    );
     const luna = await screen.findByRole<HTMLButtonElement>("switch", {
       name: /GPT-5\.6 Luna/u,
     });
     const sol = screen.getByRole<HTMLButtonElement>("switch", {
       name: /GPT-5\.6 Sol/u,
     });
-    expect(
-      screen.getByRole("group", { name: "GPT-5.6 Luna" }).textContent
-    ).toContain("Default window:272K tokens");
+    expect(screen.getAllByRole("columnheader").map(header => header.textContent))
+      .toEqual([en.modelFieldId, en.modelFieldName, en.contextWindowInput, en.modelFieldEnabled]);
     expect(luna.getAttribute("aria-checked")).toBe("true");
     expect(sol.getAttribute("aria-checked")).toBe("true");
 
@@ -168,33 +177,18 @@ describe("OpenAI Codex settings model catalog", () => {
       models: ["gpt-5.6-sol"],
     });
 
-    const capacity = await screen.findByRole<HTMLInputElement>("spinbutton", {
-      name: en.contextWindowInput,
-    });
-    expect(capacity.value).toBe("");
+    const capacity = screen.getByRole<HTMLInputElement>("textbox", { name: /GPT-5\.6 Luna context window/u });
+    expect(capacity.placeholder).toBe("272");
     fireEvent.change(capacity, { target: { value: "512" } });
-    fireEvent.click(screen.getByRole("button", { name: en.contextWindowSave }));
-    await waitFor(() => {
-      expect(contextWindow).toBe(512_000);
-    });
-    const contextPosts = () =>
-      fetchMock.mock.calls.filter(
-        ([input, init]) =>
-          String(input).endsWith("/context-window") && init?.method === "POST"
-      );
-    expect(JSON.parse(String(contextPosts()[0]?.[1]?.body))).toEqual({
-      contextWindow: 512_000,
-    });
+    fireEvent.blur(capacity);
+    await waitFor(() => expect(capacity.value).toBe("512"));
+    expect(contextWindow).toBe(512_000);
 
     fireEvent.change(capacity, { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: en.contextWindowSave }));
-    await waitFor(() => {
-      expect(contextWindow).toBeNull();
-    });
-    expect(JSON.parse(String(contextPosts()[1]?.[1]?.body))).toEqual({
-      contextWindow: null,
-    });
-    expect(screen.getByText(en.contextWindowHint)).toBeDefined();
+    fireEvent.blur(capacity);
+    await waitFor(() => expect(capacity.disabled).toBe(false));
+    expect(contextWindow).toBeNull();
+    expect(screen.getByText(en.modelWindowHint)).toBeDefined();
 
     const imageModel = await screen.findByRole<HTMLSelectElement>("combobox", {
       name: en.imageGenerationModel,
@@ -303,9 +297,16 @@ describe("OpenAI Codex settings model catalog", () => {
     });
 
     fireEvent.change(capacity, { target: { value: "1.0001" } });
-    fireEvent.click(screen.getByRole("button", { name: en.contextWindowSave }));
+    fireEvent.blur(capacity);
     expect(await screen.findByText(en.contextWindowInvalid)).toBeDefined();
-    expect(contextPosts()).toHaveLength(2);
+    const windowPosts = fetchMock.mock.calls.filter(([input, init]) =>
+      String(input).endsWith("/models") && init?.method === "POST" &&
+      JSON.parse(String(init.body)).modelContextWindow !== undefined
+    );
+    expect(windowPosts.map(([, init]) => JSON.parse(String(init?.body)).modelContextWindow)).toEqual([
+      { id: "gpt-5.6-luna", tokens: 512_000 },
+      { id: "gpt-5.6-luna", tokens: null },
+    ]);
 
     fireEvent.click(screen.getByRole("button", { name: en.loginBrowser }));
     const authorization = await screen.findByRole<HTMLAnchorElement>("link", { name: en.openAuthorizationPage });

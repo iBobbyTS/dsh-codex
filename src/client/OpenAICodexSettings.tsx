@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import type { OpenAICodexUsage } from "../usage.ts";
 import type {
-  ContextWindowPreferences,
   FastModePreferences,
   ImageToolPreferences,
   ModelCatalogEntry,
@@ -21,6 +20,7 @@ import type {
 import { OPENAI_CODEX_IMAGE_MODELS } from "../image-model.ts";
 import type { OpenAICodexImageModel } from "../image-model.ts";
 import { OPENAI_CODEX_SEARCH_SETTINGS_PATH } from "../auth-paths.ts";
+import { DEFAULT_REASONING_SUMMARY, isReasoningSummary, REASONING_SUMMARIES } from "../reasoning-summary.ts";
 import { subscribeOpenAICodexUsage } from "./usage-events.ts";
 
 const STATUS_PATH = "/plugins/dsh-openai-codex/auth/status";
@@ -30,7 +30,6 @@ const LOGOUT_PATH = "/plugins/dsh-openai-codex/auth/logout";
 const IMAGE_TOOLS_PATH = "/plugins/dsh-openai-codex/image-tools";
 const RESPONSE_API_PATH = "/plugins/dsh-openai-codex/response-api";
 const MODEL_CATALOG_PATH = "/plugins/dsh-openai-codex/models";
-const CONTEXT_WINDOW_PATH = "/plugins/dsh-openai-codex/context-window";
 const FAST_MODE_SETTINGS_PATH = "/plugins/dsh-openai-codex/fast-mode-default";
 const MODEL_FALLBACK_SETTINGS_PATH =
   "/plugins/dsh-openai-codex/model-fallback";
@@ -180,69 +179,21 @@ const toggleTrackStyle: CSSProperties = {
   cursor: "pointer",
   transition: "background 120ms ease",
 };
-const modelListStyle: CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-  gap: 10,
+const modelTableStyle: CSSProperties = {
+  width: "100%",
+  borderCollapse: "collapse",
+  textAlign: "start",
+  fontSize: 13,
 };
-const modelCardStyle: CSSProperties = {
-  display: "flex",
-  minWidth: 0,
-  flexDirection: "column",
-  gap: 12,
-  padding: 12,
-  border: "1px solid var(--dsw-alias-border-l2)",
-  borderRadius: 10,
-  background: "var(--dsw-alias-bg-layer-1)",
-  color: "var(--dsw-alias-label-primary)",
-};
-const modelCardHeaderStyle: CSSProperties = {
-  display: "flex",
-  minWidth: 0,
-  alignItems: "flex-start",
-  justifyContent: "space-between",
-  gap: 12,
-};
-const modelMetadataStyle: CSSProperties = {
-  display: "flex",
-  minWidth: 0,
-  flexDirection: "column",
-  gap: 5,
-};
-const modelFieldStyle: CSSProperties = {
-  display: "flex",
-  minWidth: 0,
-  alignItems: "baseline",
-  gap: 5,
-};
-const modelFieldLabelStyle: CSSProperties = {
-  color: "var(--dsw-alias-label-secondary)",
-  fontSize: 11,
-  lineHeight: "16px",
-};
-const modelNameStyle: CSSProperties = {
-  fontSize: 14,
-  lineHeight: "20px",
-  fontWeight: 600,
+const modelCellStyle: CSSProperties = {
+  padding: "8px 10px",
+  borderBottom: "1px solid var(--dsw-alias-border-l2)",
+  textAlign: "start",
 };
 const modelIdStyle: CSSProperties = {
+  ...modelCellStyle,
   overflowWrap: "anywhere",
   fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-  fontSize: 12,
-  lineHeight: "18px",
-  color: "var(--dsw-alias-label-secondary)",
-};
-const modelWindowStyle: CSSProperties = {
-  fontSize: 13,
-  lineHeight: "18px",
-  whiteSpace: "nowrap",
-};
-const modelEnableStyle: CSSProperties = {
-  display: "flex",
-  flex: "0 0 auto",
-  alignItems: "center",
-  gap: 7,
-  cursor: "pointer",
 };
 const numberInputStyle: CSSProperties = {
   boxSizing: "border-box",
@@ -322,7 +273,7 @@ function PreferenceToggle({
       style={{
         ...toggleTrackStyle,
         opacity: disabled ? 0.55 : 1,
-        background: checked
+        backgroundColor: checked
           ? "var(--dsw-alias-button-primary-fill)"
           : "var(--dsw-alias-bg-layer-2, #c8ccd2)",
       }}
@@ -337,7 +288,7 @@ function PreferenceToggle({
           width: 16,
           height: 16,
           borderRadius: "50%",
-          background: "var(--dsw-alias-label-primary-foreground)",
+          backgroundColor: "var(--dsw-alias-label-primary-foreground)",
           boxShadow: "0 1px 3px rgba(0, 0, 0, 0.25)",
           transition: "left 120ms ease",
         }}
@@ -465,62 +416,61 @@ function contextWindowTokens(draft: string): number | null | undefined {
   return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : undefined;
 }
 
-function formatContextWindow(tokens: number): string {
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format(tokens / 1_000)}K`;
-}
-
-interface ModelCheckboxProps {
+interface ModelRowProps {
   model: ModelCatalogEntry;
   checked: boolean;
   disabled: boolean;
   onChange: (checked: boolean) => void;
+  onWindowChange: (id: string, tokens: number | null) => Promise<void>;
+  onInvalidWindow: () => void;
   t: NonNullable<OpenAICodexSettingsProps["t"]>;
 }
 
-/** Self-contained model selector card with four explicit fields. */
-function ModelCheckbox({
-  model,
-  checked,
-  disabled,
-  onChange,
-  t,
-}: ModelCheckboxProps) {
-  const contextWindow = formatContextWindow(model.contextWindow);
+function ModelRow({ model, checked, disabled, onChange, onWindowChange, onInvalidWindow, t }: ModelRowProps) {
+  const defaultWindow = model.defaultContextWindow ?? model.contextWindow;
+  const initial = contextWindowDraft(model.contextWindow === defaultWindow ? null : model.contextWindow);
+  const [draft, setDraft] = useState(initial);
+  useEffect(() => setDraft(initial), [initial]);
+  const save = () => {
+    if (draft === initial || disabled) return;
+    const tokens = contextWindowTokens(draft);
+    if (tokens === undefined) {
+      onInvalidWindow();
+      setDraft(initial);
+      return;
+    }
+    setDraft(initial);
+    void onWindowChange(model.id, tokens);
+  };
   return (
-    <div
-      style={{ ...modelCardStyle, opacity: disabled ? 0.55 : 1 }}
-      role="group"
-      aria-label={model.name}>
-      <div style={modelCardHeaderStyle}>
-        <span style={modelFieldStyle}>
-          <span style={modelFieldLabelStyle}>{t("modelFieldName")}</span>
-          <span style={modelNameStyle}>{model.name}</span>
-        </span>
-        <span style={modelEnableStyle}>
-          <span style={modelFieldLabelStyle}>{t("modelFieldEnabled")}</span>
-          <PreferenceToggle
-            checked={checked}
-            disabled={disabled}
-            label={t("modelEnableLabel", { name: model.name })}
-            onChange={onChange}
-          />
-        </span>
-      </div>
-      <div style={modelMetadataStyle}>
-        <span style={modelFieldStyle}>
-          <span style={modelFieldLabelStyle}>{t("modelFieldId")}</span>
-          <span style={modelIdStyle}>{model.id}</span>
-        </span>
-        <span style={modelFieldStyle}>
-          <span style={modelFieldLabelStyle}>
-            {t("modelFieldDefaultWindow")}
-          </span>
-          <span style={modelWindowStyle}>
-            {t("modelContextWindowValue", { value: contextWindow })}
-          </span>
-        </span>
-      </div>
-    </div>
+    <tr>
+      <th scope="row" style={{ ...modelIdStyle, fontWeight: 400 }}>{model.id}</th>
+      <td style={modelCellStyle}>{model.name}</td>
+      <td style={modelCellStyle}>
+        <input
+          type="text"
+          inputMode="decimal"
+          aria-label={t("modelWindowLabel", { name: model.name })}
+          placeholder={contextWindowDraft(defaultWindow)}
+          value={draft}
+          disabled={disabled}
+          style={{ ...numberInputStyle, width: "8ch" }}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onBlur={save}
+          onKeyDown={event => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+        />
+      </td>
+      <td style={modelCellStyle}>
+        <PreferenceToggle
+          checked={checked}
+          disabled={disabled}
+          label={t("modelEnableLabel", { name: model.name })}
+          onChange={onChange}
+        />
+      </td>
+    </tr>
   );
 }
 
@@ -724,14 +674,6 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
   const [modelCatalogError, setModelCatalogError] = useState<
     string | undefined
   >();
-  const [contextWindow, setContextWindow] = useState<
-    ContextWindowPreferences | undefined
-  >();
-  const [contextWindowDraftValue, setContextWindowDraftValue] = useState("");
-  const [contextWindowBusy, setContextWindowBusy] = useState(false);
-  const [contextWindowError, setContextWindowError] = useState<
-    string | undefined
-  >();
   const [fastMode, setFastMode] = useState<FastModePreferences | undefined>();
   const [fastModeBusy, setFastModeBusy] = useState(false);
   const [fastModeError, setFastModeError] = useState<string | undefined>();
@@ -812,28 +754,21 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
     );
   }, [t]);
   useEffect(() => {
+    if (status.status === "loading" || status.status === "signing-in") return;
+    let active = true;
+    setModelCatalog(undefined);
     void jsonRequest<ModelCatalogSettings>(MODEL_CATALOG_PATH).then(
       (value) => {
+        if (!active) return;
         setModelCatalog(value);
         setModelCatalogError(undefined);
       },
       () => {
-        setModelCatalogError(t("modelCatalogSettingsFailed"));
+        if (active) setModelCatalogError(t("modelCatalogLoadFailed"));
       }
     );
-  }, [t]);
-  useEffect(() => {
-    void jsonRequest<ContextWindowPreferences>(CONTEXT_WINDOW_PATH).then(
-      (value) => {
-        setContextWindow(value);
-        setContextWindowDraftValue(contextWindowDraft(value.contextWindow));
-        setContextWindowError(undefined);
-      },
-      () => {
-        setContextWindowError(t("contextWindowSettingsFailed"));
-      }
-    );
-  }, [t]);
+    return () => { active = false; };
+  }, [t, status.status]);
   useEffect(() => {
     void jsonRequest<FastModePreferences>(FAST_MODE_SETTINGS_PATH).then(
       (value) => {
@@ -1001,26 +936,17 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
     }
   };
 
-  const updateContextWindow = async (): Promise<void> => {
-    const parsed = contextWindowTokens(contextWindowDraftValue);
-    if (parsed === undefined) {
-      setContextWindowError(t("contextWindowInvalid"));
-      return;
-    }
-    setContextWindowBusy(true);
-    setContextWindowError(undefined);
+  const updateModelWindow = async (id: string, tokens: number | null): Promise<void> => {
+    setModelCatalogBusy(true);
+    setModelCatalogError(undefined);
     try {
-      const saved = await jsonRequest<ContextWindowPreferences>(
-        CONTEXT_WINDOW_PATH,
-        "POST",
-        { contextWindow: parsed }
-      );
-      setContextWindow(saved);
-      setContextWindowDraftValue(contextWindowDraft(saved.contextWindow));
+      setModelCatalog(await jsonRequest<ModelCatalogSettings>(MODEL_CATALOG_PATH, "POST", {
+        modelContextWindow: { id, tokens },
+      }));
     } catch {
-      setContextWindowError(t("contextWindowSettingsFailed"));
+      setModelCatalogError(t("contextWindowSettingsFailed"));
     } finally {
-      setContextWindowBusy(false);
+      setModelCatalogBusy(false);
     }
   };
 
@@ -1333,62 +1259,41 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
           <h3 style={quotaTitleStyle}>{t("modelCatalog")}</h3>
           <p style={{ ...bodyStyle, marginTop: 5 }}>{t("modelCatalogIntro")}</p>
         </div>
-        <div style={modelListStyle} role="group" aria-label={t("modelCatalog")}>
-          {modelCatalog?.availableModels.map((model) => (
-            <ModelCheckbox
-              key={model.id}
-              model={model}
-              checked={modelCatalog.models.includes(model.id)}
-              disabled={modelCatalogBusy}
-              onChange={(checked) => {
-                void updateVisibleModel(model.id, checked);
-              }}
-              t={t}
-            />
-          ))}
-        </div>
+        {modelCatalog !== undefined && modelCatalog.availableModels.length > 0 ? (
+          <>
+            <div style={{ overflowX: "auto" }}>
+              <table style={modelTableStyle} aria-label={t("modelCatalog")}>
+                <thead>
+                  <tr>
+                    <th scope="col" style={modelCellStyle}>{t("modelFieldId")}</th>
+                    <th scope="col" style={modelCellStyle}>{t("modelFieldName")}</th>
+                    <th scope="col" style={modelCellStyle}>{t("contextWindowInput")}</th>
+                    <th scope="col" style={modelCellStyle}>{t("modelFieldEnabled")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {modelCatalog.availableModels.map(model => (
+                    <ModelRow
+                      key={model.id}
+                      model={model}
+                      checked={modelCatalog.models.includes(model.id)}
+                      disabled={modelCatalogBusy}
+                      onChange={checked => { void updateVisibleModel(model.id, checked); }}
+                      onWindowChange={updateModelWindow}
+                      onInvalidWindow={() => setModelCatalogError(t("contextWindowInvalid"))}
+                      t={t}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p style={bodyStyle}>{t("modelWindowHint")}</p>
+          </>
+        ) : modelCatalog === undefined ? null : (
+          <p style={bodyStyle}>{t(status.status === "signed-in" ? "modelCatalogEmpty" : "modelCatalogSignIn")}</p>
+        )}
         {modelCatalogError === undefined ? null : (
           <p style={errorStyle}>{modelCatalogError}</p>
-        )}
-      </div>
-      <div style={cardStyle}>
-        <div>
-          <h3 style={quotaTitleStyle}>{t("contextWindow")}</h3>
-          <p style={{ ...bodyStyle, marginTop: 5 }}>
-            {t("contextWindowIntro")}
-          </p>
-        </div>
-        <div style={{ ...rowStyle, justifyContent: "flex-start" }}>
-          <label htmlFor="openai-codex-context-window" style={statusStyle}>
-            {t("contextWindowInput")}
-          </label>
-          <input
-            id="openai-codex-context-window"
-            type="number"
-            inputMode="decimal"
-            min="0.001"
-            step="0.001"
-            placeholder={t("contextWindowPlaceholder")}
-            value={contextWindowDraftValue}
-            disabled={contextWindow === undefined || contextWindowBusy}
-            style={numberInputStyle}
-            onChange={(event) => {
-              setContextWindowDraftValue(event.currentTarget.value);
-            }}
-          />
-          <button
-            type="button"
-            style={primaryButtonStyle}
-            disabled={contextWindow === undefined || contextWindowBusy}
-            onClick={() => {
-              void updateContextWindow();
-            }}>
-            {contextWindowBusy ? t("working") : t("contextWindowSave")}
-          </button>
-        </div>
-        <p style={bodyStyle}>{t("contextWindowHint")}</p>
-        {contextWindowError === undefined ? null : (
-          <p style={errorStyle}>{contextWindowError}</p>
         )}
       </div>
       <div style={cardStyle}>
@@ -1456,6 +1361,30 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
         <div>
           <h3 style={quotaTitleStyle}>{t("responseApi")}</h3>
           <p style={{ ...bodyStyle, marginTop: 5 }}>{t("responseApiIntro")}</p>
+        </div>
+        <div style={toggleRowStyle}>
+          <div style={toggleCopyStyle}>
+            <label htmlFor="openai-codex-reasoning-summary" style={statusStyle}>
+              {t("reasoningSummary")}
+            </label>
+            <p id="openai-codex-reasoning-summary-hint" style={bodyStyle}>
+              {t("reasoningSummaryHint")}
+            </p>
+          </div>
+          <select
+            id="openai-codex-reasoning-summary"
+            aria-describedby="openai-codex-reasoning-summary-hint"
+            value={responseApi?.reasoningSummary ?? DEFAULT_REASONING_SUMMARY}
+            disabled={responseApi === undefined || responseApiBusy}
+            style={{ ...numberInputStyle, width: "auto" }}
+            onChange={(event) => {
+              const reasoningSummary = event.currentTarget.value;
+              if (isReasoningSummary(reasoningSummary)) void updateResponseApi({ reasoningSummary });
+            }}>
+            {REASONING_SUMMARIES.map((summary) => (
+              <option key={summary} value={summary}>{t(`reasoningSummary.${summary}`)}</option>
+            ))}
+          </select>
         </div>
         <div style={toggleRowStyle}>
           <span style={toggleCopyStyle}>

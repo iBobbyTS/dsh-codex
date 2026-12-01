@@ -31,8 +31,8 @@ function providerFixture(id = 'openai-codex'): {
   }
 }
 
-function model(provider: string, id = 'gpt-5'): Model<'openai-codex-responses'> {
-  return { provider, id, name: 'GPT-5', api: 'openai-codex-responses', contextWindow: 1, input: ['text'] } as unknown as Model<'openai-codex-responses'>
+function model(provider: string, id = 'gpt-5', serviceTiers = ['priority']): Model<'openai-codex-responses'> {
+  return { provider, id, name: 'GPT-5', api: 'openai-codex-responses', contextWindow: 1, input: ['text'], codex: { serviceTiers } } as unknown as Model<'openai-codex-responses'>
 }
 
 describe('OpenAI Codex Fast Mode registry', () => {
@@ -70,7 +70,10 @@ describe('OpenAI Codex Fast Mode adapter boundary', () => {
     const wrapped = withOpenAICodexFastMode(fixture.provider, registry)
     const options: SimpleStreamOptions = { sessionId: 'session-a', temperature: 0.2 }
     wrapped.streamSimple(model('openai-codex'), {} as PiContext, options)
-    expect(fixture.streamSimple).toHaveBeenCalledWith(expect.anything(), expect.anything(), options)
+    const standardOptions = fixture.streamSimple.mock.lastCall?.[2] as SimpleStreamOptions | undefined
+    expect(standardOptions).toMatchObject(options)
+    expect(await standardOptions?.onPayload?.({ model: 'gpt-5', input: [], service_tier: 'default' }, model('openai-codex')))
+      .toEqual({ model: 'gpt-5', input: [] })
     registry.set('session-a', true)
     wrapped.streamSimple(model('openai-codex'), {} as PiContext, options)
     const enabledOptions = fixture.streamSimple.mock.lastCall?.[2] as SimpleStreamOptions | undefined
@@ -79,7 +82,7 @@ describe('OpenAI Codex Fast Mode adapter boundary', () => {
     expect(await enabledOptions?.onPayload?.({ model: 'gpt-5', input: [] }, model('openai-codex')))
       .toEqual({ model: 'gpt-5', input: [], service_tier: 'priority' })
     wrapped.streamSimple(model('openai-codex'), {} as PiContext, { temperature: 0.2 })
-    expect(fixture.streamSimple).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), { temperature: 0.2 })
+    expect(fixture.streamSimple.mock.lastCall?.[2]).toMatchObject({ temperature: 0.2 })
     await Promise.resolve()
     expect(fixture.payloads).toContainEqual({ model: 'gpt-5', input: [], service_tier: 'priority' })
   })
@@ -106,14 +109,27 @@ describe('OpenAI Codex Fast Mode adapter boundary', () => {
     expect(fixture.streamSimple).toHaveBeenCalledWith(expect.anything(), expect.anything(), { sessionId: 'session-a' })
   })
 
-  it('does not spend the priority tier on Luna Reserve recovery requests', () => {
+  it('does not spend the priority tier on Luna Reserve recovery requests', async () => {
     const fixture = providerFixture()
     const registry = new FastModeRegistry()
     registry.set('session-a', true)
     const wrapped = withOpenAICodexFastMode(fixture.provider, registry, () => true)
     const options: SimpleStreamOptions = { sessionId: 'session-a' }
-    wrapped.streamSimple(model('openai-codex', OPENAI_CODEX_LUNA_RESERVE_MODEL), {} as PiContext, options)
-    expect(fixture.streamSimple).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), options)
+    const reserve = model('openai-codex', OPENAI_CODEX_LUNA_RESERVE_MODEL)
+    wrapped.streamSimple(reserve, {} as PiContext, options)
+    const reserveOptions = fixture.streamSimple.mock.lastCall?.[2] as SimpleStreamOptions | undefined
+    expect(await reserveOptions?.onPayload?.({ model: reserve.id, input: [], service_tier: 'priority' }, reserve))
+      .toEqual({ model: reserve.id, input: [] })
+  })
+
+  it('omits priority when it is missing from the selected model catalog entry', async () => {
+    const fixture = providerFixture()
+    const wrapped = withOpenAICodexFastMode(fixture.provider, undefined, () => true)
+    const unsupported = model('openai-codex', 'unsupported', ['ultrafast'])
+    wrapped.streamSimple(unsupported, {} as PiContext)
+    const options = fixture.streamSimple.mock.lastCall?.[2] as SimpleStreamOptions | undefined
+    expect(await options?.onPayload?.({ model: unsupported.id, input: [] }, unsupported))
+      .toEqual({ model: unsupported.id, input: [] })
   })
 
   it('adds priority for any session while the Fast Mode default is forced on', async () => {
@@ -130,6 +146,8 @@ describe('OpenAI Codex Fast Mode adapter boundary', () => {
 
     fastModeDefault = false
     wrapped.streamSimple(model('openai-codex'), {} as PiContext, { sessionId: 'unregistered-session' })
-    expect(fixture.streamSimple).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), { sessionId: 'unregistered-session' })
+    const standardOptions = fixture.streamSimple.mock.lastCall?.[2] as SimpleStreamOptions | undefined
+    expect(await standardOptions?.onPayload?.({ model: 'gpt-5', input: [] }, model('openai-codex')))
+      .toEqual({ model: 'gpt-5', input: [] })
   })
 })

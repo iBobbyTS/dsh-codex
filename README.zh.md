@@ -63,9 +63,9 @@ bundle 会为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`。dsh settings �
 
 ## 模型目录
 
-登录后，插件从 Codex 订阅端点刷新当前账号的模型目录，获取模型名称、输入能力、推理档位、默认上下文和 Responses Lite、推理档位更新的能力标记。在线目录只缓存在内存中，按账号隔离。在线目录不可用时，插件使用 Codex CLI/Desktop 的 `models_cache.json` 或随包的 pi-ai 目录。本地查找顺序为 `DSH_CODEX_MODELS_CACHE`、`CODEX_HOME/models_cache.json`、`~/.codex/models_cache.json`。
+登录后，插件从 Codex 订阅端点获取当前账号的模型目录和能力标记，并用 GitHub 上最新的 Codex CLI 稳定版发布标签生成 `client_version`。最近一次成功获取的目录按账号缓存在内存中。
 
-已保存的模型选择会保留。新增模型可以在下面的设置中启用；缓存暂时不可用不会删除已保存的模型 ID。新发现模型若没有随包价格信息，用量价格估算为 0，不能把它理解为该模型免费。
+已保存的模型选择会保留。新增模型可以在下面的设置中启用；缓存暂时不可用不会删除已保存的模型 ID。远端目录不含订阅价格，token 成本估算显示为 0。
 
 默认情况下，模型选择器会展示完整的 `openai-codex` 目录。打开 **设置 → OpenAI Codex**，通过模型复选框选择需要显示的条目。该选择实时生效并持久保存；修改后 dsh 会刷新 Web 与 TUI 的模型目录。
 
@@ -83,15 +83,9 @@ bundle 会为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`。dsh settings �
 
 ## 上下文窗口
 
-打开 **设置 → OpenAI Codex → 上下文窗口**，可以用 K tokens 为单位覆盖客户端容量。例如输入 `512` 表示 512,000 tokens；留空会恢复各模型在 pi-ai 目录中的默认值。保存后的值会在下一次请求时应用到全部 Codex 模型，并显示在 `/codex config` 中；已打开会话的用量分母会在该请求后刷新。
+在 **设置 → OpenAI Codex → 模型选择器中显示的模型** 中，可以逐个修改上下文窗口。输入 `512` 表示 512,000 tokens，按 Enter 或离开输入框保存，留空恢复默认。Terra 默认 500K，Luna 默认 300K，Daybreak、Astra、Sol 和其他模型默认 1M。已经配置的全局 `contextWindow` 仍是未设置单模型覆盖值时的兜底。
 
-也可以在初始配置中填写精确 token 数：
-
-```yaml
-- id: llm-openai-codex
-  config:
-    contextWindow: 512000
-```
+列表先显示各后缀系列的最新模型，接着显示 Daybreak，最后按 slug 降序显示其他模型。
 
 该功能在 Harness 一侧对应 Codex CLI 的 `model_context_window` 概念，不会向 Responses 端点发送上下文窗口字段。解析后的容量会直接控制 dsh 的上下文用量分母、溢出判断、输出 token 收缩和自动压缩阈值；较小的值会更早压缩。较大的值不会提高后端模型的真实容量，模型不支持时仍可能返回上下文溢出错误。
 
@@ -121,7 +115,7 @@ bundle 会为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`。dsh settings �
 
 `read_image` 在返回实际图片块之前，会先验证图片并把字节持久化为 dsh 附件。本地路径原样委托给 Harness，继续沿用当前文件系统和沙箱行为；URL 扩展会限制重定向次数与下载字节数，拒绝内嵌凭据和本地／私网／特殊网络目标，并在每一跳把连接固定到已经验证的公网地址。
 
-对符合条件的 Codex GPT 会话，Web 输入框还会显示仅对当前会话生效的 Fast Mode 开关。开启后只为该会话加入提供方的 priority service tier，不会修改已保存的模型设置；旁边的额度条显示每周额度和重置时间。Responses 的 HTTP 响应头或 WebSocket 事件返回新额度时，界面会即时刷新。设置页另有默认关闭的 **默认强制开启 1.5 倍速** 开关，开启后所有会话默认使用 1.5 倍速，无需逐会话点击开关，但额度消耗更快。
+对符合条件的 Codex GPT 会话，Web 输入框还会显示仅对当前会话生效的 Fast Mode 开关。开启后，远端模型目录支持 Fast 的模型会收到 `service_tier: "priority"` 和对应的路由提示。旁边的额度条显示每周额度和重置时间。Responses 的 HTTP 响应头或 WebSocket 事件返回新额度时，界面会即时刷新。设置页另有默认关闭的 **默认强制开启 1.5 倍速** 开关，开启后会为支持 Fast 的模型统一请求该档位，额度消耗更快。
 
 ## 搜索
 
@@ -149,14 +143,16 @@ dsh-codex 0.3.0 不再写入已停用的 `web/openai-codex-search-llm-request` �
 
 受影响的用户应按**[历史 Session 修复指南](docs/session-repair.zh.md)**操作。命令默认只做 dry-run，保留源 generation，并要求停止 dsh 后显式传入 `--apply`。
 
-## Responses API 实验功能
+## Responses API 设置
 
-设置页提供两个默认关闭、仅作用于 `openai-codex` 的开关：
+设置页的**推理摘要**支持自动（默认）、简短、详细和关闭。已有会话从下一次模型调用生效。摘要样式与思考档位独立设置。
+
+以下两个开关默认关闭，仅作用于 `openai-codex`：
 
 - **WebSocket 上下文复用**：保持 `store: false`，首次推理前可发送 `generate: false` 预热 Codex 连接。同一会话继续复用连接，且下一轮与已有上下文严格衔接时，请求会通过 `previous_response_id` 只发送新增输入；历史改写、压缩、Fork、连接中断或进程重启后会自动发送完整上下文。关闭开关时，普通轮次使用 SSE，每次都发送 Harness 完整上下文。
 - **原生 Responses 压缩**：按 Codex 当前的 V2 流程，把现有历史和一个 `compaction_trigger` item 发给 `codex/responses`。近期客户端消息与返回的加密 compaction item 会一起保存在 Harness 检查点中，并在后续 Codex 请求发送前还原；关闭开关不会破坏已经生成的检查点。V2 压缩不可用或请求失败时，同一次调用会自动回退到原来的 Harness 模型摘要。
 
-两个开关互相独立。默认配置使用 SSE 和 `dsh-compaction-basic` 的文本摘要路径。普通请求启用顺序推理摘要，并在后端返回路由令牌时于同一轮复用。模型声明支持 Responses Lite 时，插件使用其请求格式。
+两个开关互相独立。默认配置使用 SSE 和 `dsh-compaction-basic` 的文本摘要路径。请求推理摘要时启用顺序交付，后端返回路由令牌时在同一轮复用。模型声明支持 Responses Lite 时，插件使用其请求格式。
 
 会话运行时修改模型选择器里的思考档位，会在下一次模型调用生效。支持的 Codex 模型通过 `configuration_update` 保存档位变更，同时保留请求的起始档位以便复用缓存。已在生成中的调用继续使用原档位。
 
