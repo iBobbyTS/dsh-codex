@@ -12,10 +12,12 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import SessionProjectionRuntime from '@deepseek-ai/dsh-session-projection'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as OpenAICodex from '../src/index.ts'
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64')
+const GIF_1X1 = Buffer.from('47494638396101000100800000000000ffffff21f90401000000002c000000000100010000020244010021f90401000000002c00000000010001000002024401003b', 'hex')
 const signal = new AbortController().signal
 
 let workspace: string
@@ -60,7 +62,8 @@ async function setup(
   const ctx = new Context()
   context = ctx
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime, { mode: 'native' })
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolExecutor)
   if (sandboxMode === undefined) {
     await ctx.plugin(LocalFileSystem, { cwd: workspace })
   } else {
@@ -103,13 +106,19 @@ async function generate(
   model = 'gpt-5.6-sol',
   provider = OpenAICodex.OPENAI_CODEX_PROVIDER,
 ) {
-  return ctx.tools.execute({
+  const batch = await ctx.tools.execute({
     signal,
-    callId: ToolCallId(`imagegen-${++callCounter}`),
-    name: OpenAICodex.IMAGEGEN_TOOL_NAME,
-    arguments: args,
+    calls: [{
+      type: 'tool-call',
+      id: ToolCallId(`imagegen-${++callCounter}`),
+      name: OpenAICodex.IMAGEGEN_TOOL_NAME,
+      arguments: JSON.stringify(args),
+    }],
     agent: agent(messages, model, provider) as never,
   })
+  const outcome = batch.results[0]
+  if (outcome === undefined) throw new Error('imagegen tool batch returned no result')
+  return outcome.result
 }
 
 function successfulFetch() {
@@ -180,6 +189,78 @@ describe('imagegen', () => {
     const match = text.match(/<output_path operation="create">([^<]+)<\/output_path>/u)
     expect(basename(match?.[1] ?? '')).toMatch(/^generated-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z-[0-9a-f]{8}\.png$/u)
     expect(await readFile(match?.[1] ?? 'missing')).toEqual(PNG_1X1)
+  })
+
+  it('saves the original GIF and keeps a readable static preview plus durable diagnostics', async () => {
+    const ctx = await setup()
+    const imageMetadata = { dimensions: { width: 1, height: 1 }, frames: [0, 1] }
+    const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => Response.json({
+      data: [{
+        b64_json: GIF_1X1.toString('base64'),
+        generation_id: 'gen-two-frame',
+        image_metadata: imageMetadata,
+      }],
+    }, { headers: { 'x-codex-imagegen-request-id': 'req-imagegen-123' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await generate(ctx, {
+      prompt: 'Animate a tiny pixel',
+      transparent_background: true,
+      gif: { frame_count: 2, frame_duration_ms: 80 },
+    })
+
+    expect(result).toMatchObject({
+      isError: false,
+      meta: { sourceMediaType: 'image/gif', requestId: 'req-imagegen-123', generationId: 'gen-two-frame', imageMetadata },
+    })
+    const attachment = result.content.find(block => block.type === 'image')?.attachment
+    if (attachment === undefined) throw new Error('expected a generated image attachment')
+    expect(attachment.mediaType).not.toBe('image/gif')
+    await expect(ctx.attachments.readImage(attachment)).resolves.toMatchObject({ ref: attachment })
+    const text = result.content.find(block => block.type === 'text')?.text ?? ''
+    expect(text).toContain('Static frame of the generated GIF')
+    expect(text).not.toContain('req-imagegen-123')
+    const path = text.match(/<output_path operation="create">([^<]+)<\/output_path>/u)?.[1]
+    expect(basename(path ?? '')).toMatch(/^generated-.*\.gif$/u)
+    expect(await readFile(path ?? 'missing')).toEqual(GIF_1X1)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe(OpenAICodex.OPENAI_CODEX_IMAGE_GENERATIONS_URL)
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      background: 'transparent',
+      output_format: 'gif',
+      frame_count: 2,
+      frame_duration_ms: 80,
+    })
+  })
+
+  it('rejects invalid GIF timing and safely reports the upstream request ID on failures', async () => {
+    const ctx = await setup()
+    const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => Response.json(
+      { error: { message: `Unavailable for ${accessToken('image-account')}` } },
+      { status: 503, headers: { 'x-codex-imagegen-request-id': 'req-imagegen-failed' } },
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const invalid = await generate(ctx, { prompt: 'Animate this', gif: { frame_duration_ms: 1 } })
+    expect(invalid).toMatchObject({ isError: true })
+    expect(invalid.content.find(block => block.type === 'text')?.text).toContain('gif.frame_duration_ms')
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const result = await generate(ctx, { prompt: 'Animate this', gif: {}, transparent_background: false })
+    expect(result.isError).toBe(true)
+    const errorText = result.content.find(block => block.type === 'text')?.text
+    expect(errorText).toContain('req-imagegen-failed')
+    expect(errorText).toContain('[REDACTED]')
+    expect(errorText).not.toContain(accessToken('image-account'))
+    const [, init] = fetchMock.mock.calls[0] ?? []
+    expect(JSON.parse(String(init?.body))).toEqual({
+      prompt: 'Animate this',
+      background: 'opaque',
+      output_format: 'gif',
+      model: OpenAICodex.OPENAI_CODEX_IMAGE_MODEL,
+      quality: 'auto',
+      size: 'auto',
+    })
   })
 
   it('reads reference paths through ctx.fs and sends data URLs only inside the provider request', async () => {

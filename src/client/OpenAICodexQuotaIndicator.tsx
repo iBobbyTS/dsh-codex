@@ -7,6 +7,7 @@ import type { OpenAICodexUsage, OpenAICodexRateLimitWindow } from '../usage.ts'
 import { OPENAI_CODEX_AUTH_STATUS_PATH } from '../auth-paths.ts'
 import { formatOpenAICodexResetAt } from './OpenAICodexSettings.tsx'
 import type { OpenAICodexSettingsKey } from './locales.ts'
+import { subscribeOpenAICodexUsage } from './usage-events.ts'
 
 const WEEK_SECONDS = 7 * 24 * 60 * 60
 const USAGE_POLL_INTERVAL_MS = 60_000
@@ -125,13 +126,14 @@ export function OpenAICodexQuotaIndicator({ directory, t }: OpenAICodexQuotaIndi
       return
     }
 
-    const controller = new AbortController()
-    let inFlight = false
+    let pending: AbortController | undefined
     let disposed = false
 
     const refresh = async (): Promise<void> => {
-      if (inFlight || disposed) return
-      inFlight = true
+      if (disposed) return
+      pending?.abort()
+      const controller = new AbortController()
+      pending = controller
       try {
         const response = await fetch(OPENAI_CODEX_AUTH_STATUS_PATH, {
           method: 'GET',
@@ -141,23 +143,25 @@ export function OpenAICodexQuotaIndicator({ directory, t }: OpenAICodexQuotaIndi
         })
         const value: unknown = await response.json().catch(() => undefined)
         const usage = response.ok ? usageFromStatus(value) : undefined
-        if (!disposed && !controller.signal.aborted) {
+        if (!controller.signal.aborted) {
           setRequest(usage === undefined ? { status: 'hidden' } : { status: 'ready', usage })
         }
       } catch {
-        if (!disposed && !controller.signal.aborted) setRequest({ status: 'hidden' })
+        if (!controller.signal.aborted) setRequest({ status: 'hidden' })
       } finally {
-        inFlight = false
+        if (pending === controller) pending = undefined
       }
     }
 
     setRequest({ status: 'loading' })
     void refresh()
+    const unsubscribe = subscribeOpenAICodexUsage(() => { void refresh() })
     const timer = window.setInterval(() => { void refresh() }, USAGE_POLL_INTERVAL_MS)
     return () => {
       disposed = true
       window.clearInterval(timer)
-      controller.abort()
+      unsubscribe()
+      pending?.abort()
     }
   }, [eligible])
 

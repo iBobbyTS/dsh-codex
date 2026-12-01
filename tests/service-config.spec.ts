@@ -34,3 +34,18 @@ describe('credentialFile configuration seam', () => {
     expect(service.credentials.filename).toBe(openAICodexAuthPath())
   })
 })
+
+describe('Codex search preference', () => {
+  it('defaults off and applies live configuration updates without replacing the service', async () => {
+    const service = new OpenAICodexService(preferences)
+    try {
+      expect(service.searchPreferences()).toEqual({ useCodexSearch: false })
+      service.refreshSettings({ useCodexSearch: true })
+      expect(service.searchPreferences()).toEqual({ useCodexSearch: true })
+      service.refreshSettings({ useCodexSearch: false })
+      expect(service.searchPreferences()).toEqual({ useCodexSearch: false })
+    } finally {
+      await service.dispose()
+    }
+  })
+})

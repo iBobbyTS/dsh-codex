@@ -167,6 +167,12 @@ export class OpenAICodexProxyTransport {
     )) as unknown as Response;
   };
 
+  /** A Codex-owned WebSocket uses the same scoped proxy pool as its HTTP request. */
+  readonly webSocketDispatcher = (): Dispatcher | undefined => {
+    const preferences = this.preferences();
+    return preferences.proxyMode === "scoped" ? this.dispatcher(preferences.proxyUrl) : undefined;
+  };
+
   /** Restore host networking and close all provider-owned pools. */
   async dispose(): Promise<void> {
     await this.transition.catch(() => undefined);

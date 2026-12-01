@@ -17,6 +17,11 @@ export interface ImageToolPreferences {
   imageGenerationModel: OpenAICodexImageModel;
 }
 
+/** Search tool selection when a Codex account is available. */
+export interface SearchPreferences {
+  useCodexSearch: boolean;
+}
+
 /** Experimental request behavior used only by the OpenAI Codex adapter. */
 export interface ResponseApiPreferences {
   useWebSocketContextReuse: boolean;
@@ -61,18 +66,24 @@ export interface ModelCatalogSettings extends ModelCatalogPreferences {
 interface OpenAICodexPreferences
   extends
     ImageToolPreferences,
+    SearchPreferences,
     ResponseApiPreferences,
-    ModelCatalogPreferences,
     ContextWindowPreferences,
     FastModePreferences,
     ModelFallbackPreferences,
-    ProxyPreferences {}
+    ProxyPreferences {
+  models?: string[] | undefined;
+}
 
 /** Defaults keep generic vision-model interoperability enabled. */
 export const DEFAULT_IMAGE_TOOL_PREFERENCES: ImageToolPreferences = {
   modifyReadImage: true,
   shareImagegenWithOtherModels: true,
   imageGenerationModel: DEFAULT_OPENAI_CODEX_IMAGE_MODEL,
+};
+
+export const DEFAULT_SEARCH_PREFERENCES: SearchPreferences = {
+  useCodexSearch: false,
 };
 
 /** Conservative defaults preserve the established stateless Harness behavior. */
@@ -120,15 +131,14 @@ export class ImageToolPolicy {
     }
     this.current = {
       ...DEFAULT_IMAGE_TOOL_PREFERENCES,
+      ...DEFAULT_SEARCH_PREFERENCES,
       ...DEFAULT_RESPONSE_API_PREFERENCES,
       ...DEFAULT_CONTEXT_WINDOW_PREFERENCES,
       ...DEFAULT_FAST_MODE_PREFERENCES,
       ...DEFAULT_MODEL_FALLBACK_PREFERENCES,
       ...DEFAULT_PROXY_PREFERENCES,
       ...base,
-      models: [...(
-        base.models ?? this.modelCatalog.map((model) => model.id)
-      )],
+      models: base.models === undefined ? undefined : [...base.models],
     };
   }
 
@@ -150,11 +160,7 @@ export class ImageToolPolicy {
 
   /** Apply values committed in place by Harness's volatile configuration path. */
   refresh(base: Partial<OpenAICodexPreferences>): void {
-    this.replace({
-      ...this.current,
-      ...base,
-      models: [...(base.models ?? this.current.models)],
-    });
+    this.replace({ ...this.current, ...base });
   }
 
   /** Return a detached settings projection for the browser. */
@@ -180,6 +186,16 @@ export class ImageToolPolicy {
   ): Promise<ImageToolPreferences> {
     await this.commit(patch);
     return this.snapshot();
+  }
+
+  /** Read the search preference before admitting the tools for a model step. */
+  searchSnapshot(): SearchPreferences {
+    return { useCodexSearch: this.current.useCodexSearch };
+  }
+
+  async updateSearch(preferences: SearchPreferences): Promise<SearchPreferences> {
+    await this.commit(preferences);
+    return this.searchSnapshot();
   }
 
   /** Return the current Codex-only Responses API experiments. */
@@ -273,9 +289,10 @@ export class ImageToolPolicy {
 
   /** Return available models and the live discovery subset for the browser. */
   modelCatalogSnapshot(): ModelCatalogSettings {
+    const catalog = this.modelCatalog;
     return {
-      availableModels: this.modelCatalog.map((model) => ({ ...model })),
-      models: this.normalizeModels(this.current.models),
+      availableModels: catalog.map((model) => ({ ...model })),
+      models: this.current.models === undefined ? catalog.map(model => model.id) : this.normalizeModels(this.current.models),
     };
   }
 
@@ -286,7 +303,7 @@ export class ImageToolPolicy {
     if (patch.models === undefined) return this.modelCatalogSnapshot();
     const availableIds = new Set(this.modelCatalog.map((model) => model.id));
     const unavailableSelections = [
-      ...new Set(this.current.models.filter((id) => !availableIds.has(id))),
+      ...new Set(this.current.models?.filter((id) => !availableIds.has(id))),
     ];
     await this.commit({
       models: [
@@ -312,7 +329,7 @@ export class ImageToolPolicy {
   private replace(next: OpenAICodexPreferences): void {
     // Keep saved ids if the optional Codex cache is temporarily unavailable.
     // Discovery filters against the current catalog without deleting preferences.
-    next = { ...next, models: [...next.models] };
+    next = { ...next, models: next.models === undefined ? undefined : [...next.models] };
     const imageChanged =
       next.modifyReadImage !== this.current.modifyReadImage ||
       next.shareImagegenWithOtherModels !==

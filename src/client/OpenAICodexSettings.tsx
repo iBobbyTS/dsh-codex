@@ -1,6 +1,6 @@
 /** Plugin-owned OpenAI Codex account page inside the dsh Settings shell. */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import type { OpenAICodexUsage } from "../usage.ts";
 import type {
@@ -11,6 +11,7 @@ import type {
   ModelCatalogSettings,
   ModelFallbackPreferences,
   ResponseApiPreferences,
+  SearchPreferences,
 } from "../tool-policy.ts";
 import type { OpenAICodexSettingsKey } from "./locales.ts";
 import type {
@@ -19,6 +20,8 @@ import type {
 } from "../proxy.ts";
 import { OPENAI_CODEX_IMAGE_MODELS } from "../image-model.ts";
 import type { OpenAICodexImageModel } from "../image-model.ts";
+import { OPENAI_CODEX_SEARCH_SETTINGS_PATH } from "../auth-paths.ts";
+import { subscribeOpenAICodexUsage } from "./usage-events.ts";
 
 const STATUS_PATH = "/plugins/dsh-openai-codex/auth/status";
 const LOGIN_PATH = "/plugins/dsh-openai-codex/auth/login";
@@ -699,6 +702,9 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
   const [challenge, setChallenge] = useState<LoginChallenge | undefined>();
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
+  const [search, setSearch] = useState<SearchPreferences | undefined>();
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchError, setSearchError] = useState<string | undefined>();
   const [imageTools, setImageTools] = useState<
     ImageToolPreferences | undefined
   >();
@@ -742,13 +748,17 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
   const [proxyError, setProxyError] = useState<string | undefined>();
   const [proxySaved, setProxySaved] = useState(false);
   const trustedOriginCommand = `dsh plugin --profile web exec dsh-codex trust-origin ${window.location.origin}`;
+  const statusRevision = useRef(0);
 
   const refresh = useCallback(async () => {
+    const revision = ++statusRevision.current;
     try {
       const next = await jsonRequest<AccountStatus>(STATUS_PATH);
+      if (statusRevision.current !== revision) return;
       setStatus(next);
       if (next.status !== "signing-in") setChallenge(undefined);
     } catch (error: unknown) {
+      if (statusRevision.current !== revision) return;
       setStatus(
         error instanceof AccountRequestError &&
           error.code === "remote-web-origin-not-trusted"
@@ -764,7 +774,21 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
 
   useEffect(() => {
     void refresh();
+    const unsubscribe = subscribeOpenAICodexUsage(() => { void refresh(); });
+    return () => {
+      statusRevision.current++;
+      unsubscribe();
+    };
   }, [refresh]);
+  useEffect(() => {
+    void jsonRequest<SearchPreferences>(OPENAI_CODEX_SEARCH_SETTINGS_PATH).then(
+      (preferences) => {
+        setSearch(preferences);
+        setSearchError(undefined);
+      },
+      () => setSearchError(t("searchSettingsLoadFailed"))
+    );
+  }, [t]);
   useEffect(() => {
     void jsonRequest<ImageToolPreferences>(IMAGE_TOOLS_PATH).then(
       (value) => {
@@ -863,6 +887,7 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
   }, [refresh, status.status]);
 
   const signIn = async (method: LoginMethod): Promise<void> => {
+    statusRevision.current++;
     setBusy(true);
     setChallenge(undefined);
     setStatus({ status: "signing-in" });
@@ -889,6 +914,7 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
     setChallenge(undefined);
     try {
       await jsonRequest<{ ok: true }>(LOGOUT_PATH, "POST");
+      statusRevision.current++;
       setStatus({ status: "signed-out" });
     } catch (error: unknown) {
       setStatus({
@@ -1042,6 +1068,22 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
     }
   };
 
+  const updateSearch = async (useCodexSearch: boolean): Promise<void> => {
+    setSearchBusy(true);
+    setSearchError(undefined);
+    try {
+      setSearch(await jsonRequest<SearchPreferences>(
+        OPENAI_CODEX_SEARCH_SETTINGS_PATH,
+        "POST",
+        { useCodexSearch }
+      ));
+    } catch {
+      setSearchError(t("searchSettingsSaveFailed"));
+    } finally {
+      setSearchBusy(false);
+    }
+  };
+
   const updateModelFallback = async (
     patch: Partial<ModelFallbackPreferences>
   ): Promise<void> => {
@@ -1189,6 +1231,21 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
             t={t}
           />
         ) : null}
+      </div>
+      <div style={cardStyle}>
+        <div style={toggleRowStyle}>
+          <span style={toggleCopyStyle}>
+            <span style={statusStyle}>{t("useCodexSearch")}</span>
+            <span style={bodyStyle}>{t("useCodexSearchHint")}</span>
+          </span>
+          <PreferenceToggle
+            label={t("useCodexSearch")}
+            disabled={search === undefined || searchBusy}
+            checked={search?.useCodexSearch ?? false}
+            onChange={(checked) => { void updateSearch(checked); }}
+          />
+        </div>
+        {searchError === undefined ? null : <p style={errorStyle}>{searchError}</p>}
       </div>
       <div style={cardStyle}>
         <div>

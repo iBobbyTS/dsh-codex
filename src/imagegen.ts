@@ -33,13 +33,35 @@ export const OPENAI_CODEX_IMAGE_GENERATIONS_URL = `${OPENAI_CODEX_BASE_URL}/imag
 export const OPENAI_CODEX_IMAGE_EDITS_URL = `${OPENAI_CODEX_BASE_URL}/images/edits`
 
 const MAX_REFERENCE_IMAGES = 5
+const MAX_IMAGE_METADATA_BYTES = 1024 * 1024
+const MAX_IMAGE_METADATA_DEPTH = 24
 
-function defaultOutputPath(now = new Date(), id = randomUUID()): string {
-  const timestamp = now.toISOString().replace(/\.\d{3}Z$/u, 'Z').replaceAll(':', '-')
-  return `generated-${timestamp}-${id.slice(0, 8)}.png`
+type OutputFormat = 'png' | 'gif'
+type MetadataValue = null | boolean | number | string | MetadataValue[] | { [key: string]: MetadataValue }
+
+interface GifOptions {
+  frame_count?: number
+  frame_duration_ms?: number
 }
 
-interface ImagegenArgs {
+interface ImageGenerationOptions {
+  transparent_background?: boolean
+  gif?: GifOptions
+}
+
+interface ImageGenerationResult {
+  data: Uint8Array
+  requestId?: string
+  generationId?: string
+  imageMetadata?: Record<string, MetadataValue>
+}
+
+function defaultOutputPath(format: OutputFormat, now = new Date(), id = randomUUID()): string {
+  const timestamp = now.toISOString().replace(/\.\d{3}Z$/u, 'Z').replaceAll(':', '-')
+  return `generated-${timestamp}-${id.slice(0, 8)}.${format}`
+}
+
+interface ImagegenArgs extends ImageGenerationOptions {
   prompt: string
   referenced_image_paths?: string[]
   num_last_images_to_include?: number
@@ -48,14 +70,11 @@ interface ImagegenArgs {
 
 interface ImagegenValue {
   prompt: string
-  image: {
-    attachmentId: string
-    mediaType: 'image/png'
-    bytes: number
-    width: number
-    height: number
-    name?: string
-  }
+  image: Omit<ImageAttachmentRef, 'attachmentId'> & { attachmentId: string }
+  sourceMediaType: 'image/png' | 'image/gif'
+  requestId?: string
+  generationId?: string
+  imageMetadata?: Record<string, MetadataValue>
   file?: {
     path: string
     operation: 'create' | 'update'
@@ -65,6 +84,34 @@ interface ImagegenValue {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function imageId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_:-]{1,256}$/u.test(value)) return undefined
+  return value
+}
+
+function isMetadataValue(value: unknown, depth: number): value is MetadataValue {
+  if (depth > MAX_IMAGE_METADATA_DEPTH) return false
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0)
+  if (Array.isArray(value)) return value.every(element => isMetadataValue(element, depth + 1))
+  return isRecord(value) && Object.values(value).every(element => isMetadataValue(element, depth + 1))
+}
+
+function boundedImageMetadata(value: unknown): Record<string, MetadataValue> | undefined {
+  if (!isRecord(value) || Object.keys(value).length === 0 || !isMetadataValue(value, 0)) return undefined
+  return Buffer.byteLength(JSON.stringify(value)) <= MAX_IMAGE_METADATA_BYTES ? value : undefined
+}
+
+function validateGif(gif: GifOptions): void {
+  const { frame_count: count, frame_duration_ms: duration } = gif
+  if (count !== undefined && (!Number.isInteger(count) || count < 2 || count > 16)) {
+    throw new Error('gif.frame_count must be an integer between 2 and 16')
+  }
+  if (duration !== undefined && (!Number.isInteger(duration) || duration < 20 || duration > 2000)) {
+    throw new Error('gif.frame_duration_ms must be an integer between 20 and 2000')
+  }
 }
 
 function accountIdFromToken(access: string): string {
@@ -139,7 +186,19 @@ export class OpenAICodexImageClient {
     signal: AbortSignal,
     model: OpenAICodexImageModel = OPENAI_CODEX_IMAGE_MODEL,
   ): Promise<Uint8Array> {
+    return (await this.generateImage(prompt, images, signal, model)).data
+  }
+
+  /** Generate or edit an image and retain diagnostics separately from raster bytes. */
+  async generateImage(
+    prompt: string,
+    images: readonly string[],
+    signal: AbortSignal,
+    model: OpenAICodexImageModel = OPENAI_CODEX_IMAGE_MODEL,
+    options: ImageGenerationOptions = {},
+  ): Promise<ImageGenerationResult> {
     throwIfAborted(signal)
+    if (options.gif !== undefined) validateGif(options.gif)
     const auth = await abortable(this.models.getAuth(OPENAI_CODEX_PROVIDER), signal)
     const access = auth?.auth.apiKey
     if (access === undefined || access.length === 0) {
@@ -148,10 +207,17 @@ export class OpenAICodexImageClient {
     const endpoint = images.length === 0
       ? OPENAI_CODEX_IMAGE_GENERATIONS_URL
       : OPENAI_CODEX_IMAGE_EDITS_URL
+    const transparent = options.transparent_background
+    const gif = options.gif
     const body = {
       ...images.length === 0 ? {} : { images: images.map(image_url => ({ image_url })) },
       prompt,
-      background: 'auto',
+      background: transparent === undefined ? 'auto' : transparent ? 'transparent' : 'opaque',
+      ...(gif === undefined ? {} : {
+        output_format: 'gif',
+        frame_count: gif.frame_count,
+        frame_duration_ms: gif.frame_duration_ms,
+      }),
       model,
       quality: 'auto',
       size: 'auto',
@@ -175,45 +241,46 @@ export class OpenAICodexImageClient {
       throwIfAborted(signal)
       throw new Error('OpenAI Codex image request failed', { cause: error })
     }
+    const requestId = imageId(response.headers.get('x-codex-imagegen-request-id'))
+    const requestTrace = requestId === undefined ? '' : ` (image request ID ${requestId})`
     let payload: unknown
     try {
       payload = await response.json()
     } catch (error: unknown) {
-      throw new Error(`OpenAI Codex returned an unprocessable image response (HTTP ${response.status})`, { cause: error })
+      throwIfAborted(signal)
+      throw new Error(`OpenAI Codex returned an unprocessable image response (HTTP ${response.status})${requestTrace}`, { cause: error })
     }
     if (!response.ok) {
       const detail = providerMessage(payload)
-      const message = detail === undefined
-        ? `OpenAI Codex image request failed (HTTP ${response.status})`
-        : `OpenAI Codex image request failed (HTTP ${response.status}): ${detail}`
+      const message = `OpenAI Codex image request failed (HTTP ${response.status})${requestTrace}${detail === undefined ? '' : `: ${detail}`}`
       throw new Error(response.status === 401 || response.status === 403
         ? `${message}; run "dsh plugin --profile web exec dsh-codex login" again`
         : message)
     }
     if (!isRecord(payload) || !Array.isArray(payload['data'])) {
-      throw new Error('OpenAI Codex returned an image response without data')
+      throw new Error(`OpenAI Codex returned an image response without data${requestTrace}`)
     }
     const first = payload['data'][0]
-    if (!isRecord(first) || typeof first['b64_json'] !== 'string' || first['b64_json'].length === 0) {
-      throw new Error('OpenAI Codex returned an image response without base64 image data')
+    if (!isRecord(first) || typeof first['b64_json'] !== 'string') {
+      throw new Error(`OpenAI Codex returned an image response without base64 image data${requestTrace}`)
     }
     const encoded = first['b64_json'].trim()
-    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(encoded)) {
-      throw new Error('OpenAI Codex returned malformed base64 image data')
+    if (encoded.length === 0 || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) {
+      throw new Error(`OpenAI Codex returned malformed base64 image data${requestTrace}`)
     }
-    return Buffer.from(encoded, 'base64')
+    const generationId = imageId(first['generation_id'])
+    const imageMetadata = boundedImageMetadata(first['image_metadata'])
+    return {
+      data: Buffer.from(encoded, 'base64'),
+      ...requestId === undefined ? {} : { requestId },
+      ...generationId === undefined ? {} : { generationId },
+      ...imageMetadata === undefined ? {} : { imageMetadata },
+    }
   }
 }
 
 function attachmentRef(value: ImagegenValue['image']): ImageAttachmentRef {
-  return {
-    attachmentId: AttachmentId(value.attachmentId),
-    mediaType: value.mediaType,
-    bytes: value.bytes,
-    width: value.width,
-    height: value.height,
-    ...value.name === undefined ? {} : { name: value.name },
-  }
+  return { ...value, attachmentId: AttachmentId(value.attachmentId) }
 }
 
 function contentOf(value: ImagegenValue): ContentBlock[] {
@@ -223,7 +290,7 @@ function contentOf(value: ImagegenValue): ContentBlock[] {
   return [
     {
       type: 'text',
-      text: `<image>${value.image.mediaType}, ${value.image.width}x${value.image.height} px, ${value.image.bytes} bytes</image>${file}`,
+      text: `<image>${value.image.mediaType}, ${value.image.width}x${value.image.height} px, ${value.image.bytes} bytes</image>${value.sourceMediaType === 'image/gif' && value.image.mediaType !== 'image/gif' ? '\n<preview>Static frame of the generated GIF</preview>' : ''}${file}`,
     },
     { type: 'image', attachment: attachmentRef(value.image) },
   ]
@@ -296,6 +363,8 @@ function parseArgs(args: ImagegenArgs): Required<Pick<ImagegenArgs, 'prompt'>> &
     ...paths.length === 0 ? {} : { referenced_image_paths: paths },
     ...count === undefined ? {} : { num_last_images_to_include: count },
     ...args.output_path === undefined ? {} : { output_path: args.output_path },
+    ...args.transparent_background === undefined ? {} : { transparent_background: args.transparent_background },
+    ...args.gif === undefined ? {} : { gif: args.gif },
   }
 }
 
@@ -309,12 +378,22 @@ export function imagegenTool(
   const client = new OpenAICodexImageClient(credentials, requestFetch)
   return defineTool({
     name: IMAGEGEN_TOOL_NAME,
-    description: 'Generate or edit an image with the GPT Image backend selected in OpenAI Codex settings. Omit both reference fields for a new image. Use referenced_image_paths for workspace files, or num_last_images_to_include for attached, viewed, or previously generated conversation images. Never provide both. Multiple images keep chronological/path-array order; identify them as Image 1, Image 2, and so on in the prompt. The generated PNG is always saved in the active local or Remote SSH workspace; output_path chooses its location, otherwise a unique generated-<timestamp>-<id>.png name is used.',
+    description: 'Generate or edit an image with the GPT Image backend selected in OpenAI Codex settings. Omit both reference fields for a new image. Use referenced_image_paths for workspace files, or num_last_images_to_include for attached, viewed, or previously generated conversation images. Never provide both. Multiple images keep chronological/path-array order; identify them as Image 1, Image 2, and so on in the prompt. Use gif only when the user asks for an animation. The original PNG or GIF is written to the active workspace when allowed. The attachment for a GIF can be a static preview.',
     parameters: {
       prompt: { type: 'string', required: true, description: 'Complete generation or edit instruction. For multiple references, name each input by its Image N order.' },
       referenced_image_paths: { type: 'array', items: { type: 'string' }, description: 'Up to five local or active-workspace image paths, in Image 1..N order.' },
       num_last_images_to_include: { type: 'integer', description: 'Use the most recent 1–5 conversation images, preserving chronological order.' },
-      output_path: { type: 'string', description: 'Optional active-workspace path for the generated PNG. Omit it to save under a unique generated-<timestamp>-<id>.png name. Existing files remain subject to filesystem write-intent policy.' },
+      transparent_background: { type: 'boolean', description: 'Request a transparent background. Set to false to request an opaque background. Omit for the backend default.' },
+      gif: {
+        type: 'object',
+        description: 'Opt in to GIF output. Use {} for the default frame count and duration.',
+        additionalProperties: false,
+        properties: {
+          frame_count: { type: 'integer', description: 'Number of frames, from 2 to 16. Default is 9.' },
+          frame_duration_ms: { type: 'integer', description: 'Frame duration in milliseconds, from 20 to 2000. Default is 200.' },
+        },
+      },
+      output_path: { type: 'string', description: 'Optional active-workspace path for the original image. Omit it for a unique .png or .gif filename. Existing files remain subject to filesystem write-intent policy.' },
     },
     output: {
       schema: {
@@ -322,17 +401,29 @@ export function imagegenTool(
         additionalProperties: false,
         properties: {
           prompt: { type: 'string', required: true },
+          sourceMediaType: { type: 'string', required: true, enum: ['image/png', 'image/gif'] },
+          requestId: { type: 'string' },
+          generationId: { type: 'string' },
+          imageMetadata: { type: 'object', additionalProperties: true },
           image: {
             type: 'object',
             required: true,
             additionalProperties: false,
             properties: {
               attachmentId: { type: 'string', required: true },
-              mediaType: { type: 'string', required: true, enum: ['image/png'] },
+              mediaType: { type: 'string', required: true, enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] },
               bytes: { type: 'integer', required: true },
               width: { type: 'integer', required: true },
               height: { type: 'integer', required: true },
               name: { type: 'string' },
+              originalDimensions: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  width: { type: 'integer', required: true },
+                  height: { type: 'integer', required: true },
+                },
+              },
             },
           },
           file: {
@@ -347,6 +438,12 @@ export function imagegenTool(
         },
       },
       render: (_args, value) => contentOf(value),
+      presentationMeta: (_args, { sourceMediaType, requestId, generationId, imageMetadata }) => ({
+        sourceMediaType,
+        ...requestId === undefined ? {} : { requestId },
+        ...generationId === undefined ? {} : { generationId },
+        ...imageMetadata === undefined ? {} : { imageMetadata },
+      }),
     },
     isConcurrencySafe: args => args.output_path === undefined,
     async execute(rawArgs, exec) {
@@ -358,27 +455,27 @@ export function imagegenTool(
         : args.num_last_images_to_include !== undefined
           ? await conversationImages(ctx, exec, args.num_last_images_to_include)
           : []
-      const data = await client.generate(
+      const { data, ...metadata } = await client.generateImage(
         args.prompt,
         images,
         exec.signal,
         policy.snapshot().imageGenerationModel,
+        args,
       )
-      const mediaType = imageMediaType(data)
-      if (mediaType !== 'image/png') throw new Error('OpenAI Codex image response was not a PNG')
-      const ref = await ctx.attachments.saveImage({ data, mediaType, name: 'generated.png' })
+      const format: OutputFormat = args.gif === undefined ? 'png' : 'gif'
+      const sourceMediaType = `image/${format}` as const
+      if (imageMediaType(data) !== sourceMediaType) {
+        const trace = metadata.requestId === undefined ? '' : ` (image request ID ${metadata.requestId})`
+        throw new Error(`OpenAI Codex image response was not a ${format.toUpperCase()}${trace}`)
+      }
+      const ref = await ctx.attachments.saveImage({ data, mediaType: sourceMediaType, name: `generated.${format}` })
       const value: ImagegenValue = {
         prompt: args.prompt,
-        image: {
-          attachmentId: ref.attachmentId,
-          mediaType,
-          bytes: ref.bytes,
-          width: ref.width,
-          height: ref.height,
-          ...ref.name === undefined ? {} : { name: ref.name },
-        },
+        image: ref,
+        sourceMediaType,
+        ...metadata,
       }
-      const outputPath = args.output_path ?? defaultOutputPath()
+      const outputPath = args.output_path ?? defaultOutputPath(format)
       try {
         const cwd = exec.agent?.session.header.cwd
         const target = await ctx.fs.resolve(outputPath, { ...cwd === undefined ? {} : { cwd }, signal: exec.signal })

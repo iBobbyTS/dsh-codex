@@ -6,16 +6,17 @@
 
 import type { Context, Volatile } from "@deepseek-ai/cordis";
 import { randomUUID } from "node:crypto";
+import { WebError } from "@deepseek-ai/dsh-web";
 import z from "@deepseek-ai/schemastery";
 import type {} from "@deepseek-ai/dsh-attachment";
 import type {} from "@deepseek-ai/dsh-agent";
 import type {} from "@deepseek-ai/dsh-session";
-import type {} from "@deepseek-ai/dsh-web";
 import type {} from "@deepseek-ai/dsh-host-webserver";
 import type {} from "@deepseek-ai/dsh-tools";
 import type {} from "@deepseek-ai/dsh-fs";
 import type {} from "@deepseek-ai/dsh-settings";
 import type {} from "@deepseek-ai/cordis-plugin-loader";
+import type { AdapterRegistrationHandle } from "@deepseek-ai/dsh-llm";
 import {
   createOpenAICodexAdapter,
   createOpenAICodexModelProvider,
@@ -24,8 +25,13 @@ import {
 import { registerOpenAICodexAuthRoutes } from "./auth-routes.ts";
 import { installReadImageEnhancement } from "./read-image-enhancement.ts";
 import { imagegenTool } from "./imagegen.ts";
-import { ImageToolPolicy } from "./tool-policy.ts";
+import { DEFAULT_SEARCH_PREFERENCES, ImageToolPolicy } from "./tool-policy.ts";
 import { FastModeRegistry } from "./fast-mode.ts";
+import { webRunTool } from "./web-run.ts";
+import { installWebRunPolicy } from "./web-run-policy.ts";
+import { WebRunReadiness } from "./web-run-readiness.ts";
+import { getOpenAICodexModelCapabilities } from "./model-catalog.ts";
+import { installReasoningUpdates } from "./reasoning-updates.ts";
 import { installOpenAICodexModelFallback } from "./model-fallback.ts";
 import { assertNoOpenAICodexProviderConflict } from "./doctor.ts";
 import {
@@ -46,6 +52,7 @@ export {
   DEFAULT_IMAGE_TOOL_PREFERENCES,
   DEFAULT_MODEL_FALLBACK_PREFERENCES,
   DEFAULT_RESPONSE_API_PREFERENCES,
+  DEFAULT_SEARCH_PREFERENCES,
   ImageToolPolicy,
 } from "./tool-policy.ts";
 export type {
@@ -54,6 +61,7 @@ export type {
   ModelFallbackPreferences,
   ImageToolPreferences,
   ResponseApiPreferences,
+  SearchPreferences,
 } from "./tool-policy.ts";
 export {
   isOpenAICodexReauthRequiredError,
@@ -81,7 +89,6 @@ import {
   DEFAULT_OPENAI_CODEX_SEARCH_MAX_OUTPUT_TOKENS,
   DEFAULT_OPENAI_CODEX_SEARCH_MODE,
   DEFAULT_OPENAI_CODEX_SEARCH_MODEL,
-  OpenAICodexSearchProvider,
 } from "./search.ts";
 import type {
   OpenAICodexSearchContextSize,
@@ -158,6 +165,7 @@ export {
   OPENAI_CODEX_SEARCH_PROVIDER,
   OPENAI_CODEX_SEARCH_URL,
 } from "./search.ts";
+export { WEB_RUN_TOOL_NAME } from "./web-run.ts";
 export type {
   OpenAICodexSearchContextSize,
   OpenAICodexSearchMode,
@@ -168,7 +176,7 @@ export type {
 /** Stable Cordis plugin name. */
 export const name = "llm-openai-codex";
 
-/** LLM and web registries required before the composite provider can register. */
+/** LLM and web registries required by the composite plugin. */
 export const inject = ["llm", "web"];
 
 /** Composite model and standalone-search configuration. */
@@ -181,6 +189,8 @@ export interface Config {
   contextWindow?: number | null;
   /** Model used for auxiliary standalone searches. */
   searchModel?: string;
+  /** Enable the Codex web_run tool when the account can authenticate. */
+  useCodexSearch?: boolean;
   /** Cached, indexed, or live web access. */
   searchMode?: OpenAICodexSearchMode;
   /** Amount of search context returned by the provider. */
@@ -215,6 +225,7 @@ export const Config = z.object({
     z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
   ]).default(null).volatile(),
   searchModel: z.string().default(DEFAULT_OPENAI_CODEX_SEARCH_MODEL),
+  useCodexSearch: z.boolean().default(DEFAULT_SEARCH_PREFERENCES.useCodexSearch).volatile(),
   searchMode: z
     .union(["cached", "indexed", "live"] as const)
     .default(DEFAULT_OPENAI_CODEX_SEARCH_MODE),
@@ -270,11 +281,19 @@ export function apply(ctx: Context, config: Config): void {
   const settingsNamespace = (ctx.fiber as unknown as {
     entry?: { options?: { id?: string } };
   }).entry?.options?.id ?? name;
-  const modelProvider = createOpenAICodexModelProvider((input, init) => service.proxy.fetch(input, init));
+  const credentials = new OpenAICodexCredentialStore(config.credentialFile);
+  const modelProvider = createOpenAICodexModelProvider((input, init) => service.proxy.fetch(input, init), credentials);
+  const searchReadiness = new WebRunReadiness(credentials, (input, init) => service.proxy.fetch(input, init));
+  let registration: AdapterRegistrationHandle | undefined;
+  const announceCatalog = (): void => { registration?.replace([OPENAI_CODEX_PROVIDER]); };
+  const refreshCatalog = async (): Promise<void> => {
+    if (await modelProvider.refreshCatalog()) announceCatalog();
+  };
   const livePreferences = () => ({
-    models: [...liveValue(config.models, openAICodexModelCatalog(modelProvider).map((model) => model.id))],
+    models: liveValue(config.models, undefined),
     contextWindow: liveValue(config.contextWindow, null),
     modifyReadImage: liveValue(config.modifyReadImage, true),
+    useCodexSearch: liveValue(config.useCodexSearch, DEFAULT_SEARCH_PREFERENCES.useCodexSearch),
     shareImagegenWithOtherModels: liveValue(config.shareImagegenWithOtherModels, true),
     imageGenerationModel: liveValue(config.imageGenerationModel, DEFAULT_OPENAI_CODEX_IMAGE_MODEL),
     useWebSocketContextReuse: liveValue(config.useWebSocketContextReuse, false),
@@ -285,12 +304,20 @@ export function apply(ctx: Context, config: Config): void {
     proxyUrl: liveValue(config.proxyUrl, DEFAULT_PROXY_PREFERENCES.proxyUrl),
   });
   const service = new OpenAICodexService({
-    ...(config.credentialFile === undefined ? {} : { credentialFile: config.credentialFile }),
+    credentials,
+    onAccountChanged() {
+      searchReadiness.reset();
+      modelProvider.invalidateCatalog();
+      if (registration !== undefined) {
+        adapter.resetResponses();
+        announceCatalog();
+      }
+      void refreshCatalog();
+    },
     settingsNamespace,
     modelCatalog: () => openAICodexModelCatalog(modelProvider),
     ...livePreferences(),
   });
-  const credentials = service.credentials;
   const imageTools = service.policy;
   const fastMode = new FastModeRegistry();
   assertNoOpenAICodexProviderConflict(
@@ -299,6 +326,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.provide("openAICodex", service);
   ctx.effect(
     () => async () => {
+      searchReadiness.reset();
       await service.dispose();
     },
     "dsh-openai-codex: proxy transport"
@@ -309,41 +337,66 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on("loader/volatile-update", () => {
     service.refreshSettings(livePreferences());
   });
-  ctx.llm.registerAdapter(
-    [OPENAI_CODEX_PROVIDER],
-    createOpenAICodexAdapter(
-      credentials,
-      () => ctx.get("attachments"),
-      () => imageTools.responseApiSnapshot(),
-      fastMode,
-      () => imageTools.modelCatalogSnapshot().models,
-      () => imageTools.contextWindowSnapshot().contextWindow,
-      service.proxy.fetch,
-      () => imageTools.fastModeSnapshot().fastModeDefault,
-      modelProvider
-    )
+  const turns = new Map<string, string>();
+  ctx.on('agent/pre-step', ({ agent, turn, modelSelection }, next) => {
+    if (modelSelection.provider === OPENAI_CODEX_PROVIDER) turns.set(String(agent.session.id), String(turn));
+    return next();
+  });
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (status === 'idle') turns.delete(String(agent.session.id));
+  });
+  ctx.on('agent/disposed', ({ agent }) => { turns.delete(String(agent.session.id)); });
+  installReasoningUpdates(ctx, name => {
+    const model = modelProvider.getModels().find(entry => entry.id === name);
+    return getOpenAICodexModelCapabilities(model).supportsReasoningEffortUpdates ? model : undefined;
+  });
+  const adapter = createOpenAICodexAdapter(
+    credentials,
+    () => ctx.get("attachments"),
+    () => imageTools.responseApiSnapshot(),
+    fastMode,
+    () => imageTools.modelCatalogSnapshot().models,
+    () => imageTools.contextWindowSnapshot().contextWindow,
+    service.proxy.fetch,
+    () => imageTools.fastModeSnapshot().fastModeDefault,
+    modelProvider,
+    {
+      refreshCatalog,
+      getTurnId: sessionId => turns.get(sessionId),
+      getWebSocketDispatcher: service.proxy.webSocketDispatcher,
+      onResponseHeaders: (headers, accountId) => { void service.observeResponseHeaders(headers, accountId); },
+      onWebSocketEvent: (event, accountId) => { void service.observeWebSocketEvent(event, accountId); },
+    },
   );
+  registration = ctx.llm.registerAdapter([OPENAI_CODEX_PROVIDER], adapter);
+  ctx.effect(() => () => {
+    registration = undefined;
+    modelProvider.invalidateCatalog();
+    adapter.closeResponses();
+  }, 'dsh-openai-codex: Responses runtime');
   ctx.effect(
     () => installOpenAICodexModelFallback(ctx, service),
     "dsh-openai-codex: backend model fallback"
   );
-  ctx.web.registerSearchProvider(
-    new OpenAICodexSearchProvider({
-      credentials,
-      fetch: service.proxy.fetch,
-      model: config.searchModel ?? DEFAULT_OPENAI_CODEX_SEARCH_MODEL,
-      mode: config.searchMode ?? DEFAULT_OPENAI_CODEX_SEARCH_MODE,
-      contextSize:
-        config.searchContextSize ?? DEFAULT_OPENAI_CODEX_SEARCH_CONTEXT_SIZE,
-      maxOutputTokens:
-        config.searchMaxOutputTokens ??
-        DEFAULT_OPENAI_CODEX_SEARCH_MAX_OUTPUT_TOKENS,
-      resolveRequestId: () =>
-        String(
-          ctx.get("agents")?.currentInitiator()?.session.id ?? randomUUID()
-        ),
-    })
-  );
+  ctx.inject(["tools", "agents"], (toolCtx) => {
+    installWebRunPolicy(toolCtx, {
+      enabled: () => service.searchPreferences().useCodexSearch,
+      ready: searchReadiness.check,
+      createTool: onRequestError => webRunTool({
+        credentials,
+        fetch: service.proxy.fetch,
+        model: config.searchModel ?? DEFAULT_OPENAI_CODEX_SEARCH_MODEL,
+        mode: config.searchMode ?? DEFAULT_OPENAI_CODEX_SEARCH_MODE,
+        contextSize: config.searchContextSize ?? DEFAULT_OPENAI_CODEX_SEARCH_CONTEXT_SIZE,
+        maxOutputTokens: config.searchMaxOutputTokens ?? DEFAULT_OPENAI_CODEX_SEARCH_MAX_OUTPUT_TOKENS,
+        resolveRequestId: () => String(toolCtx.agents.currentInitiator()?.session.id ?? randomUUID()),
+        onRequestError(execution, error) {
+          onRequestError(execution);
+          if (error instanceof WebError && error.code === "WEB_PROVIDER_CREDENTIAL_MISSING") searchReadiness.reset();
+        },
+      }),
+    });
+  });
   ctx.inject(["webServer"], (webCtx) =>
     registerOpenAICodexAuthRoutes(
       webCtx,

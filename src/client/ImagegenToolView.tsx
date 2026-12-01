@@ -42,6 +42,7 @@ function resultParts(block: ToolCallViewProps['block']): {
   failed: boolean
   image?: ImageAttachmentRef
   path?: string
+  imageMetadata?: Record<string, unknown>
   writeFailed: boolean
   resultText: string
 } {
@@ -55,11 +56,23 @@ function resultParts(block: ToolCallViewProps['block']): {
     else if (item.type === 'text') text += item.text
   }
   const path = text.match(/<output_path\s+operation="(?:create|update)">([^<]+)<\/output_path>/u)?.[1]
+  const meta = block.meta
+  let imageMetadata: Record<string, unknown> | undefined
+  if (typeof meta === 'object' && meta !== null && !Array.isArray(meta)) {
+    const { sourceMediaType, requestId, generationId, imageMetadata: providerMetadata } = meta
+    imageMetadata = {
+      ...(sourceMediaType === 'image/png' || sourceMediaType === 'image/gif') && sourceMediaType !== image?.mediaType ? { sourceMediaType } : {},
+      ...typeof requestId === 'string' ? { requestId } : {},
+      ...typeof generationId === 'string' ? { generationId } : {},
+      ...typeof providerMetadata === 'object' && providerMetadata !== null && !Array.isArray(providerMetadata) ? { imageMetadata: providerMetadata } : {},
+    }
+  }
   return {
     running: false,
     failed: block.isError,
     ...image === undefined ? {} : { image },
     ...path === undefined ? {} : { path },
+    ...imageMetadata === undefined ? {} : { imageMetadata },
     writeFailed: text.includes('<output_error>'),
     resultText: text,
   }
@@ -89,6 +102,7 @@ function resultOutput(result: ReturnType<typeof resultParts>): string {
   if (result.image === undefined) return result.resultText
   return JSON.stringify({
     attachment: result.image,
+    ...result.imageMetadata,
     ...result.path === undefined ? {} : { outputPath: result.path },
     ...result.writeFailed ? { workspaceSave: 'failed' } : {},
   }, null, 2)

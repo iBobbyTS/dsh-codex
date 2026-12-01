@@ -37,6 +37,9 @@ export const DEFAULT_OPENAI_CODEX_SEARCH_CONTEXT_SIZE = 'medium'
 /** Default output budget for the standalone search response. */
 export const DEFAULT_OPENAI_CODEX_SEARCH_MAX_OUTPUT_TOKENS = 10_000
 
+// Search results can carry PDF screenshots as encoded image data.
+const MAX_SEARCH_RESPONSE_BYTES = 32 * 1024 * 1024
+
 /** Search modes accepted by the official standalone endpoint. */
 export type OpenAICodexSearchMode = 'cached' | 'indexed' | 'live'
 
@@ -91,7 +94,7 @@ export interface OpenAICodexSearchProviderOptions {
 }
 
 /** Convert the configured mode to the official endpoint field. */
-function externalWebAccess(mode: OpenAICodexSearchMode): boolean | 'indexed' {
+export function externalWebAccess(mode: OpenAICodexSearchMode): boolean | 'indexed' {
   switch (mode) {
     case 'cached': return false
     case 'indexed': return 'indexed'
@@ -213,7 +216,7 @@ function abortable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 
 /** Keep provider diagnostics bounded and remove JWT-like material. */
-function providerMessage(value: unknown): string | undefined {
+function providerMessage(value: unknown, access: string): string | undefined {
   if (!isRecord(value)) return undefined
   const error = value['error']
   const raw = typeof error === 'string'
@@ -221,36 +224,52 @@ function providerMessage(value: unknown): string | undefined {
     : isRecord(error) && typeof error['message'] === 'string'
       ? error['message']
       : typeof value['message'] === 'string' ? value['message'] : undefined
-  return raw?.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu, '[REDACTED]').slice(0, 1000)
+  return raw?.replaceAll(access, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu, '[REDACTED]').slice(0, 1000)
 }
 
-/** OpenAI Codex standalone-search provider using the same refreshable OAuth store as the LLM route. */
-export class OpenAICodexSearchProvider implements WebSearchProvider {
-  readonly id = OPENAI_CODEX_SEARCH_PROVIDER
+async function readSearchResponse(response: Response, signal?: AbortSignal): Promise<unknown> {
+  const reader = response.body?.getReader()
+  if (reader === undefined) throw new Error('Missing search response body')
+  const decoder = new TextDecoder()
+  let result = ''
+  let received = 0
+  let complete = false
+  try {
+    while (true) {
+      const chunk = await abortable(reader.read(), signal)
+      if (chunk.done) {
+        complete = true
+        break
+      }
+      received += chunk.value.byteLength
+      if (received > MAX_SEARCH_RESPONSE_BYTES) {
+        throw new Error('Search response exceeded the byte limit')
+      }
+      result += decoder.decode(chunk.value, { stream: true })
+    }
+    return JSON.parse(result + decoder.decode()) as unknown
+  } finally {
+    if (!complete) void reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+}
+
+/** Shared authenticated transport for the two Codex search entry points. */
+export class OpenAICodexSearchClient {
   private readonly models: Models
 
-  /**
-   * @param options - fixed trusted endpoint policy and deployment tunables.
-   */
-  constructor(private readonly options: OpenAICodexSearchProviderOptions) {
+  constructor(private readonly options: Pick<OpenAICodexSearchProviderOptions, 'credentials' | 'fetch'>) {
     const models = createModels({ credentials: options.credentials })
     models.setProvider(openaiCodexProvider(options.fetch))
     this.models = models
   }
 
-  /** The local configuration is usable; credential presence is resolved per request. */
-  available(): boolean {
-    return this.options.model.length > 0
-      && Number.isInteger(this.options.maxOutputTokens)
-      && this.options.maxOutputTokens > 0
-  }
-
-  /** @inheritdoc */
-  async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+  async request(buildBody: () => object, signal?: AbortSignal): Promise<unknown> {
     throwIfSearchAborted(signal)
     let auth
     try {
-      auth = await abortable(this.models.getAuth(OPENAI_CODEX_PROVIDER), signal)
+      auth = await abortable(this.models.getAuth(OPENAI_CODEX_PROVIDER, signal === undefined ? undefined : { signal }), signal)
     } catch (error: unknown) {
       throwIfSearchAborted(signal)
       if (isAbortError(error)) throw searchAborted(signal, error)
@@ -262,29 +281,12 @@ export class OpenAICodexSearchProvider implements WebSearchProvider {
     }
     const accountId = accountIdFromToken(access)
     throwIfSearchAborted(signal)
-
-    const body: SearchRequestBody = {
-      id: this.options.resolveRequestId(),
-      model: this.options.model,
-      input: [{
-        type: 'message',
-        role: 'user',
-        content: [{ type: 'input_text', text: request.query }],
-      }],
-      commands: { search_query: [{ q: request.query }] },
-      settings: {
-        search_context_size: this.options.contextSize,
-        allowed_callers: ['direct'],
-        external_web_access: externalWebAccess(this.options.mode),
-      },
-      max_output_tokens: this.options.maxOutputTokens,
-    }
-    this.options.recordRequest?.({ endpoint: OPENAI_CODEX_SEARCH_URL, body })
+    const body = buildBody()
     throwIfSearchAborted(signal)
 
     let response: Response
     try {
-      response = await (this.options.fetch ?? globalThis.fetch)(OPENAI_CODEX_SEARCH_URL, {
+      response = await abortable((this.options.fetch ?? globalThis.fetch)(OPENAI_CODEX_SEARCH_URL, {
         method: 'POST',
         redirect: 'error',
         headers: {
@@ -296,7 +298,7 @@ export class OpenAICodexSearchProvider implements WebSearchProvider {
         },
         body: JSON.stringify(body),
         ...signal === undefined ? {} : { signal },
-      })
+      }), signal)
     } catch (error: unknown) {
       throwIfSearchAborted(signal)
       if (isAbortError(error)) throw searchAborted(signal, error)
@@ -305,14 +307,16 @@ export class OpenAICodexSearchProvider implements WebSearchProvider {
 
     let payload: unknown
     try {
-      payload = await response.json()
+      payload = await readSearchResponse(response, signal)
     } catch (error: unknown) {
       throwIfSearchAborted(signal)
       if (isAbortError(error)) throw searchAborted(signal, error)
-      throw new WebError(`OpenAI Codex returned an unprocessable search response (HTTP ${response.status})`, 'WEB_PROVIDER_ERROR', { cause: error })
+      if (response.ok) {
+        throw new WebError(`OpenAI Codex returned an unprocessable search response (HTTP ${response.status})`, 'WEB_PROVIDER_ERROR', { cause: error })
+      }
     }
     if (!response.ok) {
-      const detail = providerMessage(payload)
+      const detail = providerMessage(payload, access)
       const message = detail === undefined
         ? `OpenAI Codex search failed (HTTP ${response.status})`
         : `OpenAI Codex search failed (HTTP ${response.status}): ${detail}`
@@ -325,6 +329,48 @@ export class OpenAICodexSearchProvider implements WebSearchProvider {
           : 'WEB_PROVIDER_ERROR',
       )
     }
+    return payload
+  }
+}
+
+/** OpenAI Codex standalone-search provider using the same refreshable OAuth store as the LLM route. */
+export class OpenAICodexSearchProvider implements WebSearchProvider {
+  readonly id = OPENAI_CODEX_SEARCH_PROVIDER
+  private readonly client: OpenAICodexSearchClient
+
+  constructor(private readonly options: OpenAICodexSearchProviderOptions) {
+    this.client = new OpenAICodexSearchClient(options)
+  }
+
+  /** The local configuration is usable; credential presence is resolved per request. */
+  available(): boolean {
+    return this.options.model.length > 0
+      && Number.isInteger(this.options.maxOutputTokens)
+      && this.options.maxOutputTokens > 0
+  }
+
+  /** @inheritdoc */
+  async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+    const payload = await this.client.request(() => {
+      const body: SearchRequestBody = {
+        id: this.options.resolveRequestId(),
+        model: this.options.model,
+        input: [{
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: request.query }],
+        }],
+        commands: { search_query: [{ q: request.query }] },
+        settings: {
+          search_context_size: this.options.contextSize,
+          allowed_callers: ['direct'],
+          external_web_access: externalWebAccess(this.options.mode),
+        },
+        max_output_tokens: this.options.maxOutputTokens,
+      }
+      this.options.recordRequest?.({ endpoint: OPENAI_CODEX_SEARCH_URL, body })
+      return body
+    }, signal)
     return mapOpenAICodexSearchResponse(payload)
   }
 }

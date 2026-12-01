@@ -4,7 +4,7 @@ This is the complete installation procedure for Codex, Claude Code, and other au
 
 ## Objective
 
-Install the public `dsh-codex` bundle into the requested DeepSeek Harness profile, enable its model and search routes, preserve unrelated user configuration, and verify non-secret login state.
+Install the public `dsh-codex` bundle into the requested DeepSeek Harness profile, enable its model route, preserve unrelated user configuration, and verify non-secret login state. Codex search is optional and defaults to off.
 
 ## Defaults
 
@@ -51,11 +51,11 @@ dsh plugin --profile web add link:E:/absolute/path/to/dsh-codex
 
 Do not run a build when committed `lib/` artifacts are present. The install command is idempotent and must leave `dsh-codex` in the profile dependency map and `dsh.profile.bundles` exactly once.
 
-### 3. Configure search without replacing user settings
+### 3. Configure optional Codex search
 
 Resolve the profile directory as `$DSH_HOME/profiles/<profile>`; when `DSH_HOME` is unset, use `~/.dsh/profiles/<profile>`.
 
-Edit its `cordis.patch.yml`, preserving all unrelated rows. Ensure exactly one row with id `llm-openai-codex` contains the selected search mode:
+Edit `cordis.patch.yml` only when the user requests Codex search or a specific search mode. Preserve unrelated rows. Set `useCodexSearch: true` if the user wants Codex search enabled, or use the switch under **Settings → OpenAI Codex** after sign-in.
 
 ```yaml
 - id: llm-openai-codex
@@ -77,8 +77,7 @@ Require all of these facts:
 
 - `llm-openai-codex` loads `dsh-codex`;
 - `agent-default-model` selects provider `openai-codex` and model `gpt-5.6-sol`, unless a later user setting overrides it;
-- the `web` row selects `searchProvider: openai-codex`;
-- `llm-openai-codex.config.searchMode` equals the selected mode.
+- any explicitly requested Codex search settings appear on `llm-openai-codex`. The base Web provider selection is independent of the switch.
 
 Stop and report the exact diagnostic if composition fails. Do not start OAuth while the bundle is absent or malformed.
 
@@ -113,7 +112,7 @@ For the `web` profile, start `dsh web` if the user wants the application running
 - `GET /plugins/dsh-openai-codex/auth/status` returns JSON without credentials;
 - Settings contains an **OpenAI Codex** section.
 
-Do not call the login endpoint as a health check because it starts OAuth. The Web composer already owns image paste and drop; do not patch dsh for Ctrl+V. The bundle can extend Harness's `read_image` with HTTP(S) URL input and adds `imagegen`; the current model route must explicitly advertise image input before either tool returns an image. `imagegen.output_path` is optional: without it, the plugin writes a uniquely named PNG in the active workspace. The generated attachment remains available when policy or filesystem capability refuses that write.
+Do not call the login endpoint as a health check because it starts OAuth. The Web composer already owns image paste and drop; do not patch dsh for Ctrl+V. The bundle can extend Harness's `read_image` with HTTP(S) URL input and adds `imagegen`; the current model route must explicitly advertise image input before either tool returns an image. `imagegen.output_path` is optional: without it, the plugin writes a uniquely named PNG or GIF in the active workspace. The generated attachment remains available when policy or filesystem capability refuses that write.
 
 ### 7. Report completion
 

@@ -213,7 +213,7 @@ describe('OpenAI Codex standalone search failures', () => {
 })
 
 describe('OpenAI Codex composite plugin', () => {
-  it('registers search through ctx.web and lets the seam cap structured sources', async () => {
+  it('leaves the native search provider selected with the default-off setting', async () => {
     root = await mkdtemp(join(await realpath(tmpdir()), 'dsh-openai-codex-plugin-'))
     vi.stubEnv('DSH_HOME', root)
     const store = new OpenAICodex.OpenAICodexCredentialStore()
@@ -235,7 +235,12 @@ describe('OpenAI Codex composite plugin', () => {
       }),
     } as never)
     await ctx.plugin(LlmRuntime)
-    await ctx.plugin(WebRuntime, { searchProvider: OpenAICodex.OPENAI_CODEX_SEARCH_PROVIDER })
+    await ctx.plugin(WebRuntime)
+    ctx.web.registerSearchProvider({
+      id: 'deepseek-search-api',
+      available: () => true,
+      search: async () => ({ content: 'Native search', sources: [], truncated: false }),
+    })
     const fiber = await ctx.plugin(OpenAICodex, {
       searchModel: 'gpt-search-plugin',
       searchMode: 'live' satisfies OpenAICodexSearchMode,
@@ -243,17 +248,19 @@ describe('OpenAI Codex composite plugin', () => {
       searchMaxOutputTokens: 321,
     })
 
-    await expect(ctx.web.search({ query: 'q', maxResults: 1 })).resolves.toEqual({
-      content: 'A synthesized answer.',
-      sources: [{ url: 'https://example.com/a', title: 'A', snippet: 'First' }],
-      truncated: true,
+    expect(ctx.openAICodex.searchPreferences().useCodexSearch).toBe(false)
+    await expect(ctx.web.search({ query: 'q' })).resolves.toEqual({
+      content: 'Native search',
+      sources: [],
+      truncated: false,
     })
+    expect(fetchMock).not.toHaveBeenCalled()
     expect(KNOWN_SESSION_EVENT_TYPES.has(OpenAICodex.OPENAI_CODEX_SEARCH_MODEL_REQUEST_EVENT)).toBe(true)
     expect(KNOWN_SESSION_EVENT_TYPES.has('web/search-model-request')).toBe(false)
     expect(append).not.toHaveBeenCalled()
     await fiber.dispose()
     expect(KNOWN_SESSION_EVENT_TYPES.has(OpenAICodex.OPENAI_CODEX_SEARCH_MODEL_REQUEST_EVENT)).toBe(true)
     await expect(ctx.web.search({ query: 'q' }))
-      .rejects.toThrow(expect.objectContaining({ code: 'WEB_PROVIDER_CONFIGURED_MISSING' }))
+      .resolves.toMatchObject({ content: 'Native search' })
   })
 })

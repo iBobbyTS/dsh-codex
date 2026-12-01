@@ -152,6 +152,62 @@ function parseLimit(id: string, name: string | undefined, value: unknown): OpenA
   return windows.length === 0 ? undefined : { id, ...name === undefined ? {} : { name }, windows }
 }
 
+/** Convert the HTTP header family and WS metered-limit name to the same bucket id. */
+export function normalizeOpenAICodexLimitId(id: string): string {
+  return id.trim().toLowerCase().replaceAll('-', '_')
+}
+
+function parseLiveWindow(used: unknown, minutes: unknown, reset: unknown): OpenAICodexRateLimitWindow | undefined {
+  if (typeof used !== 'number' || !Number.isFinite(used) || used < 0 || used > 100
+    || typeof minutes !== 'number' || !Number.isSafeInteger(minutes) || minutes <= 0
+    || !Number.isSafeInteger(minutes * 60)) return undefined
+  const resetAt = typeof reset === 'number' && Number.isSafeInteger(reset) && reset > 0 && reset <= MAX_DATE_UNIX_SECONDS
+    ? reset : undefined
+  return {
+    remainingPercent: 100 - used,
+    windowSeconds: minutes * 60,
+    ...resetAt === undefined ? {} : { resetAt },
+  }
+}
+
+function numberHeader(headers: Headers, name: string): number | undefined {
+  const raw = headers.get(name)?.trim()
+  return raw !== undefined && /^\d+(?:\.\d+)?$/u.test(raw) ? Number(raw) : undefined
+}
+
+/** Parse complete rolling windows independently; unrelated and malformed headers are inert. */
+export function parseOpenAICodexResponseRateLimits(headers: Headers): readonly OpenAICodexRateLimit[] {
+  const prefixes = new Set<string>()
+  headers.forEach((_value, name) => {
+    const prefix = /^(x-[a-z0-9_-]{1,256})-(?:primary|secondary)-used-percent$/u.exec(name)?.[1]
+    if (prefix !== undefined) prefixes.add(prefix)
+  })
+  return [...prefixes].map(prefix => {
+    const id = normalizeOpenAICodexLimitId(prefix.slice(2))
+    const name = headers.get(`${prefix}-limit-name`)?.trim()
+    const windows = ['primary', 'secondary'].map(kind => parseLiveWindow(
+      numberHeader(headers, `${prefix}-${kind}-used-percent`),
+      numberHeader(headers, `${prefix}-${kind}-window-minutes`),
+      numberHeader(headers, `${prefix}-${kind}-reset-at`),
+    )).filter(window => window !== undefined)
+    return { id, ...name && name.length <= 256 ? { name } : {}, windows }
+  }).filter(bucket => bucket.windows.length > 0)
+}
+
+/** Parse a rate-limit control frame without treating it as model content. */
+export function parseOpenAICodexWebSocketRateLimits(event: unknown): readonly OpenAICodexRateLimit[] {
+  if (!isRecord(event) || event['type'] !== 'codex.rate_limits') return []
+  const details = event['rate_limits']
+  if (!isRecord(details)) return []
+  const rawId = event['metered_limit_name'] ?? event['limit_name'] ?? 'codex'
+  if (typeof rawId !== 'string' || !/^[a-z0-9_-]{1,256}$/iu.test(rawId.trim())) return []
+  const windows = ['primary', 'secondary'].map(kind => {
+    const window = details[kind]
+    return isRecord(window) ? parseLiveWindow(window['used_percent'], window['window_minutes'], window['reset_at']) : undefined
+  }).filter(window => window !== undefined)
+  return windows.length === 0 ? [] : [{ id: normalizeOpenAICodexLimitId(rawId), windows }]
+}
+
 function exactAmount(record: Record<string, unknown>, key: string): string {
   const value = record[key]
   if (typeof value !== 'string' || value.length === 0 || value.length > 64 || !/^-?\d+(?:\.\d+)?$/u.test(value)) {
@@ -285,6 +341,7 @@ export function parseOpenAICodexUsage(value: unknown): OpenAICodexUsage {
 export async function readOpenAICodexRateLimits(
   store: OpenAICodexCredentialStore,
   requestFetch: typeof globalThis.fetch = globalThis.fetch,
+  expectedAccountId?: string,
 ): Promise<OpenAICodexUsage> {
   const models = createModels({ credentials: store })
   models.setProvider(openaiCodexProvider(requestFetch))
@@ -294,6 +351,9 @@ export async function readOpenAICodexRateLimits(
   const accountId = credential?.type === 'oauth' ? credential.accountId : undefined
   if (access === undefined || access.length === 0 || typeof accountId !== 'string' || accountId.length === 0) {
     throw new Error('OpenAI Codex is signed out')
+  }
+  if (expectedAccountId !== undefined && (accountId !== expectedAccountId || credential?.type !== 'oauth' || credential.access !== access)) {
+    throw new Error('OpenAI Codex account changed while loading usage')
   }
   const response = await requestFetch(OPENAI_CODEX_USAGE_URL, {
     method: 'GET',

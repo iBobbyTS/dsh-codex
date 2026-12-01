@@ -22,6 +22,8 @@ import {
   OPENAI_CODEX_AUTH_LOGIN_PATH,
   OPENAI_CODEX_AUTH_LOGOUT_PATH,
   OPENAI_CODEX_AUTH_STATUS_PATH,
+  OPENAI_CODEX_SEARCH_SETTINGS_PATH,
+  OPENAI_CODEX_USAGE_EVENTS_PATH,
 } from "./auth-paths.ts";
 import {
   OPENAI_CODEX_TRUSTED_ORIGINS_FILENAME,
@@ -38,6 +40,7 @@ import type {
   ModelCatalogPreferences,
   ModelFallbackPreferences,
   ResponseApiPreferences,
+  SearchPreferences,
 } from "./tool-policy.ts";
 import type { ProxyPreferences } from "./proxy.ts";
 import { isOpenAICodexImageModel } from "./image-model.ts";
@@ -47,6 +50,7 @@ export {
   OPENAI_CODEX_AUTH_LOGIN_PATH,
   OPENAI_CODEX_AUTH_LOGOUT_PATH,
   OPENAI_CODEX_AUTH_STATUS_PATH,
+  OPENAI_CODEX_SEARCH_SETTINGS_PATH,
 } from "./auth-paths.ts";
 export { OPENAI_CODEX_FAST_MODE_PATH } from "./fast-mode-paths.ts";
 
@@ -116,6 +120,7 @@ export interface OpenAICodexWebAuthOptions {
   requestFetch?: typeof globalThis.fetch;
   beforeNetworkRequest?: () => Promise<void>;
   readUsage?: () => Promise<OpenAICodexUsage>;
+  accountChanged?: () => void;
 }
 
 /** Redact provider diagnostics before they cross to the browser. */
@@ -165,6 +170,7 @@ export class OpenAICodexWebAuth {
   private readonly requestFetch: typeof globalThis.fetch;
   private readonly beforeNetworkRequest: (() => Promise<void>) | undefined;
   private readonly readUsage: () => Promise<OpenAICodexUsage>;
+  private readonly accountChanged: (() => void) | undefined;
 
   constructor(
     private readonly store: OpenAICodexCredentialStore,
@@ -176,6 +182,7 @@ export class OpenAICodexWebAuth {
       options.signInTimeoutMs ?? OPENAI_CODEX_SIGN_IN_TIMEOUT_MS;
     this.requestFetch = options.requestFetch ?? globalThis.fetch;
     this.beforeNetworkRequest = options.beforeNetworkRequest;
+    this.accountChanged = options.accountChanged;
     this.readUsage = options.readUsage ?? (() =>
       readOpenAICodexRateLimits(this.store, this.requestFetch));
     if (
@@ -221,6 +228,7 @@ export class OpenAICodexWebAuth {
     this.challenge = undefined;
     this.method = undefined;
     this.state = { status: "signed-out" };
+    this.accountChanged?.();
   }
 
   /** Abandon the active attempt without changing durable credentials. */
@@ -287,6 +295,7 @@ export class OpenAICodexWebAuth {
     )
       .then(
         async () => {
+          this.accountChanged?.();
           if (this.challenge === undefined) {
             const error = new Error(
               "OpenAI Codex sign-in finished without an authorization URL"
@@ -787,6 +796,14 @@ function modelFallbackSettingsPatch(
   return { automaticModelFallback };
 }
 
+function searchSettingsPatch(value: Record<string, unknown>): SearchPreferences {
+  const useCodexSearch = value["useCodexSearch"];
+  if (Object.keys(value).length !== 1 || typeof useCodexSearch !== "boolean") {
+    throw new TypeError("search settings require one boolean useCodexSearch field");
+  }
+  return { useCodexSearch };
+}
+
 function proxyPreferencePatch(
   value: Record<string, unknown>
 ): Partial<ProxyPreferences> {
@@ -829,6 +846,8 @@ interface ProxySettingsController {
     patch: Partial<ProxyPreferences>
   ): Promise<ProxyPreferences>;
   usage?(forceRefresh?: boolean): Promise<OpenAICodexUsage>;
+  accountChanged?(): void;
+  watchUsage?(listener: () => void): () => void;
 }
 
 /** Register the plugin-owned OAuth routes when the Web server is composed. */
@@ -845,6 +864,9 @@ export function registerOpenAICodexAuthRoutes(
   const auth = new OpenAICodexWebAuth(store, {
     ...(requestFetch === undefined ? {} : { requestFetch }),
     ...(beforeNetworkRequest === undefined ? {} : { beforeNetworkRequest }),
+    ...(proxySettings?.accountChanged === undefined
+      ? {}
+      : { accountChanged: () => proxySettings.accountChanged!() }),
     ...(proxySettings?.usage === undefined
       ? {}
       : { readUsage: () => proxySettings.usage!() }),
@@ -861,6 +883,8 @@ export function registerOpenAICodexAuthRoutes(
         )
       : new OpenAICodexTrustedOriginsStore());
   ctx.effect(() => {
+    const closeUsageStreams = new Set<() => void>();
+    let routesDisposed = false;
     const authorize = async (
       req: IncomingMessage,
       res: ServerResponse
@@ -881,6 +905,45 @@ export function registerOpenAICodexAuthRoutes(
           json(res, 200, await auth.status());
         },
       }),
+      ...(proxySettings?.watchUsage === undefined ? [] : [ctx.webServer.register({
+        kind: "exact",
+        path: OPENAI_CODEX_USAGE_EVENTS_PATH,
+        handler: async (req, res) => {
+          if (req.method !== "GET") return json(res, 405, { error: "method not allowed" });
+          if (!(await authorize(req, res)) || res.destroyed || res.writableEnded) return;
+          if (routesDisposed) return json(res, 503, { error: "plugin unavailable" });
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-store",
+            "x-accel-buffering": "no",
+          });
+          const unsubscribe = proxySettings.watchUsage!(() => {
+            void trustedRequest(req, trustedOrigins).then(trusted => {
+              if (trusted) send("data: changed\n\n");
+              else close();
+            }).catch(close);
+          });
+          const heartbeat = setInterval(() => send(": keep-alive\n\n"), 20_000);
+          heartbeat.unref();
+          function close(): void {
+            closeUsageStreams.delete(close);
+            clearInterval(heartbeat);
+            unsubscribe();
+            res.off("close", close);
+            if (!res.destroyed && !res.writableEnded) res.end();
+          }
+          function send(data: string): void {
+            try {
+              if (res.destroyed || res.writableEnded || !res.write(data)) close();
+            } catch {
+              close();
+            }
+          }
+          closeUsageStreams.add(close);
+          res.once("close", close);
+          send(": connected\n\n");
+        },
+      })]),
       ctx.webServer.register({
         kind: "exact",
         path: OPENAI_CODEX_AUTH_LOGIN_PATH,
@@ -984,6 +1047,25 @@ export function registerOpenAICodexAuthRoutes(
       ...(imageTools === undefined
         ? []
         : [
+            ctx.webServer.register({
+              kind: "exact",
+              path: OPENAI_CODEX_SEARCH_SETTINGS_PATH,
+              handler: async (req, res) => {
+                if (!(await authorize(req, res))) return;
+                if (req.method === "GET") {
+                  return json(res, 200, imageTools.searchSnapshot());
+                }
+                if (req.method !== "POST") {
+                  return json(res, 405, { error: "method not allowed" });
+                }
+                try {
+                  const preferences = searchSettingsPatch(await readSettingsBody(req));
+                  return json(res, 200, await imageTools.updateSearch(preferences));
+                } catch (error: unknown) {
+                  return json(res, 400, { error: safeMessage(error) });
+                }
+              },
+            }),
             ctx.webServer.register({
               kind: "exact",
               path: OPENAI_CODEX_IMAGE_TOOL_SETTINGS_PATH,
@@ -1147,7 +1229,9 @@ export function registerOpenAICodexAuthRoutes(
           ]),
     ];
     return async () => {
+      routesDisposed = true;
       for (const dispose of routes) dispose();
+      for (const close of closeUsageStreams) close();
       await auth.dispose();
     };
   }, "dsh-openai-codex: Web OAuth routes");

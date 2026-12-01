@@ -20,15 +20,15 @@ Status: implemented
 
 bundle 使用公开的 `PiAiAdapter` 以及随附的 `openai-codex` provider 和模型目录。凭据解析器会刷新 OAuth 状态，并把所得 bearer token 作为显式的单次请求凭据传入。它不会发现环境中的 API Key，也不依赖 dsh 的私有适配器辅助函数。按会话维护的 Fast Mode registry 只会为 Web 输入框中已开启开关的会话加入 `service_tier: priority`。升级到 rc.7 后，adapter 还会在读取历史时把旧版 pi-ai replay envelope 提升为当前 response／block 结构，从而保留已有会话的原生 reasoning 与 tool 元数据。
 
-账号用量投影只保留当前 Codex 客户端理解的两种后端 `rate_limit_upsell` 恢复形式：有序的 `model_recovery` 与 `luna_reserve`。自动恢复默认关闭。启用后，最近一次成功的用量读取可以在不延迟正常请求的前提下预先选择回退；某次请求以 `QUOTA` 失败时，会强制刷新一次用量，并且只在该结果能解析出另一个兼容模型时接管一次重试。否则，原始失败仍交给 Harness 的普通重试 waterfall。
+账号额度端点提供额度窗口、预付余额、工作区上限和现有回退指令。Responses 响应头和 WebSocket 的 `codex.rate_limits` 更新当前账号的额度窗口。Web 宿主发送同源变更通知，由界面重新读取状态。
 
-恢复逻辑位于 Agent 的 `agent/request` 与 `agent/request-error` waterfall，而不在 provider stream 内部改写请求。因此 DSH 会在发送前准备并记录实际回退路由。普通候选必须能由当前 provider 目录准确解析。Luna Reserve 使用后端授权且不参与手动模型发现的 `gpt-reserve` 路由，并按照 Codex 的做法借用普通 Luna 描述符。请求的 reasoning effort 不受支持时改用替代模型默认值。只要源路由支持视觉，就会跳过未明确支持图片输入的候选，即使当前请求还没有图片也不会让附件与图片工具在恢复后消失。Reserve 请求不带 Fast Mode，客户端上下文覆盖也不会替换其借用的容量。
+自动回退默认关闭。现有钩子仍受 DSH 0.2.2-rc.5 固定步骤模型的限制。
 
 因此，普通轮次与 `dsh-compaction-basic` 都经过标准 LLM 服务。消息转换、流式输出、工具调用、图片附件解析、用量、溢出分类、加密推理回放和取消仍由适配器负责。Codex 请求始终使用 `store: false`，所以回放数据及完整的工具调用／结果配对保存在 Harness session 中，不依赖服务端持久化的 response id。
 
 Settings 文档可以保存一个可选的上下文窗口容量，对应 Codex CLI 的全局 `model_context_window`。adapter 会包装 provider 模型发现，在下一次解析时替换每个模型描述符的 `contextWindow`，但不修改 Responses 请求体。同一个解析容量会进入 Web 上下文用量显示、溢出判断、输出 token 收缩和 `dsh-compaction-basic` 阈值；null 保留各模型的提供方默认值。由于这是客户端策略而不是后端能力协商，设置页会明确提示：增大覆盖值不能让模型实际接受更多输入。
 
-关闭 WebSocket 上下文复用时，插件明确选择 SSE，每个普通轮次都会发送 Harness 完整上下文。开启后选择 pi-ai 的 `websocket-cached` 传输，其行为与官方 Codex 客户端一致：续接状态属于单个会话可复用的连接；只有非输入请求属性一致，且新输入严格延续上一份请求和响应时，才发送 `previous_response_id` 与输入增量。历史失配、连接回退、进程重启、Fork 后的新会话 id 或压缩调用都会发送完整请求。插件不再保存自己的 response continuation。
+关闭 WebSocket 上下文复用时，普通调用走 SSE。开启后，插件建立专用连接并在推理前预热。只有请求选项一致且输入严格延续缓存前缀时，插件才发送 `previous_response_id`，否则发送完整上下文。Codex 返回的路由令牌按轮次、账号和模型隔离。插件按模型能力启用 Responses Lite，并在采用新档位的首个步骤记录变更，后续以 `configuration_update` 回放。
 
 原生压缩模式在 `GenerateOptions.purpose === 'compaction'` 时去掉 `dsh-compaction-basic` 追加的私有摘要指令，按 Codex V2 流程通过普通 `codex/responses` 流发送请求：在历史末尾追加 `compaction_trigger`，并接收唯一的加密 `compaction` 输出 item。近期客户端消息和该输出会以插件标记封装成文本，让现有 compaction 事务继续负责范围校验、事件和表层替换。普通 Codex 请求构建完成后，adapter 会把该标记替换回原生 items；这项还原不依赖开关当前是否开启，因此检查点可以跨重启并在关闭实验后继续使用。V2 请求失败会在 provider 事件对外发出前切换到普通 SSE 摘要请求，并带上完整的 Harness 压缩提示词。
 
@@ -46,13 +46,13 @@ Codex 模型从 provider 目录继承其声明的输入模态。现有 dsh Web �
 
 隐藏的 Luna Reserve 描述符保留 Luna 的图片模态与请求投影，因此附件准入和 `read_image` 会继续依据实际准备的路由工作。自动回退不会改变已配置的生图路由，即使会话请求由 `gpt-reserve` 处理也是如此。
 
-每张生成的 PNG 都会保存为附件并写入当前工作区。`output_path` 用来指定位置；省略时，插件会创建防冲突的 `generated-<时间戳>-<id>.png` 文件名。插件为 `imagegen` 注册了专用工具视图，通过所属会话读取持久附件，在对话中直接显示缩略图并支持查看原图。已发布的 dsh 版本尚未公开二进制写入原语，因此插件包含本地原子写入兼容层；它只处理 `file:` 目标，并在写入前执行当前沙箱策略。非文件执行世界必须提供 `writeBytes`；`dsh-remote-ssh` 已实现该方法，并且只在 AHP 传输内部把字节编码为 base64。远程目标绝不回退到宿主路径。如果沙箱策略或文件系统能力拒绝写入，附件仍然可用，工具结果会报告保存失败。
+原始 PNG 或 GIF 写入当前工作区。`output_path` 可指定目标，省略时插件生成带对应扩展名的唯一文件名。`imagegen` 工具视图通过所属 Session 读取完整附件引用。DSH 会为 GIF 生成静态附件预览。工具保留后端提供的请求 ID、生成 ID 和图片元数据。本地兼容写入层执行当前沙箱策略，工作区写入失败时附件仍然可用。
 
 实时设置会持久化图片模型和两个独立开关。`modifyReadImage` 为每个实时 agent 添加或撤销 scoped `read_image` 定义；关闭后立即恢复 Harness 原始定义及其 Schema。`shareImagegenWithOtherModels` 决定其他提供方的视觉模型能否执行 `imagegen`，Codex 视觉模型始终保留访问权。两个开关默认开启。
 
 ## 搜索与会话历史
 
-bundle 为 dsh 现有的 `web_search` 工具注册提供方。它使用 Codex 独立搜索端点与同一份可刷新 OAuth 凭据，把结构化文本结果转换为规范化的 HTTP(S) 引用，并支持 cached、indexed 和 live 模式。端点固定，profile 配置无法把 bearer token 重定向到其他地址。
+开关启用且当前凭据通过 ChatGPT 验证时，各模型共用 `web_run`。原生工具与插件工具保持注册，按模型步骤决定可用性。Codex 搜索正常时两种原生 Web 工具都隐藏。请求失败后，只在当前 Session 的本轮关闭 `web_run` 并恢复 `web_fetch`。`web_run` 把 Codex 的原生命令结构发送到固定的独立端点，保留结构化结果和引用 ID，并支持 cached、indexed 和 live 模式。
 
 0.3.0 之前的版本把解析后的请求记录为 `web/openai-codex-search-llm-request`。DSH 历史格式迁移所用的事件清单在构建时冻结，因此不带 `ignorable: true` 的外部事件无法通过迁移。0.3.0 不再生成该事件；旧名称只为同 generation 读取继续注册。`repair-session` 会验证受影响的历史 payload，在官方格式目录重映射 Session 时换入保持事件数量不变的内部标记，随后把它恢复为带 `ignorable: true` 的原事件，校验当前产物，并独占发布新的当前 generation，全程不修改源文件。
 
@@ -60,7 +60,7 @@ bundle 为 dsh 现有的 `web_search` 工具注册提供方。它使用 Codex �
 
 ## 组合
 
-`cordis.patch.yml` 提供一条 `llm-openai-codex` 配置项，为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`，并选择对应的搜索提供方。用户 settings 中已经保存的模型仍然优先。shell、文件系统、skills、MCP、subagents、权限、附件、压缩与 `web_search` 工具仍由选定的 dsh profile 提供。
+`cordis.patch.yml` 提供一条 `llm-openai-codex` 配置项，为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`。用户 settings 中已经保存的模型仍然优先。shell、文件系统、skills、MCP、subagents、权限、附件、压缩与 `web_search` 工具仍由选定的 dsh profile 提供。
 
 ## 后果
 

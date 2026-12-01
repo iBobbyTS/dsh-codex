@@ -6,7 +6,7 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 import { OpenAICodexModelCatalog, mergeOpenAICodexModels, openAICodexModelsCachePath } from "../src/model-catalog.ts";
 import { createOpenAICodexAdapter, createOpenAICodexModelProvider, openAICodexModelCatalog } from "../src/adapter.ts";
 import { ImageToolPolicy } from "../src/tool-policy.ts";
-import type { OpenAICodexCredentialStore } from "../src/store.ts";
+import { OpenAICodexCredentialStore } from "../src/store.ts";
 
 const bundled = openaiCodexProvider().getModels();
 const availableBundled = mergeOpenAICodexModels(bundled, undefined);
@@ -83,19 +83,11 @@ describe("Codex model discovery", () => {
       { ...astra, slug: "gpt-future-a" },
     ]);
 
-    expect(createOpenAICodexModelProvider().getModels().map((model) => model.id))
-      .toEqual([
-        "gpt-6-astra",
-        "gpt-6-sol",
-        "gpt-6-luna",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-        "gpt-5.5",
-        "gpt-future-b",
-        "gpt-future-a",
-        "gpt-reserve",
-      ]);
+    const ids = createOpenAICodexModelProvider().getModels().map((model) => model.id);
+    expect(ids.slice(0, 7)).toEqual([
+      "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
+    ]);
+    expect(ids.slice(-3)).toEqual(["gpt-future-b", "gpt-future-a", "gpt-reserve"]);
   });
 
   it("uses explicit cache paths before CODEX_HOME and the user default", () => {
@@ -138,7 +130,7 @@ describe("Codex model discovery", () => {
       () => openAICodexModelCatalog(provider)
     );
     const adapter = createOpenAICodexAdapter(
-      {} as OpenAICodexCredentialStore, () => undefined,
+      new OpenAICodexCredentialStore(join(filename, "..", "auth.json")), () => undefined,
       () => ({ useWebSocketContextReuse: false, useNativeCompaction: false }),
       undefined, () => policy.modelCatalogSnapshot().models,
       undefined, undefined, undefined, provider

@@ -24,7 +24,7 @@ describe('dsh-codex doctor', () => {
       search: true,
       imageTool: true,
       changesHarnessDefaultModel: true,
-      changesHarnessSearchRoute: true,
+      changesHarnessSearchRoute: false,
     })
     expect(report.compatibility.status).toBe('compatible')
   })
@@ -59,7 +59,7 @@ describe('dsh-codex doctor', () => {
       },
     })
     expect(report.compatibility.status).toBe('incompatible')
-    expect(report.hints.join('\n')).toMatch(/pin @earendil-works\/pi-ai to 0\.85\.1/)
+    expect(report.hints.join('\n')).toMatch(/pin @earendil-works\/pi-ai to 1\.3\.0/)
   })
 
   it('reports unknown compatibility without pretending it is supported', async () => {

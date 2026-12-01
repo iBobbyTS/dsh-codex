@@ -3,7 +3,7 @@
 import { createModels } from "@earendil-works/pi-ai";
 import type {
   AuthContext,
-  Context as PiContext,
+  TranscriptContext as PiContext,
   FetchFunction,
   MutableModels,
   Provider,
@@ -26,6 +26,8 @@ import type {
 import type { OpenAICodexCredentialStore } from "./store.ts";
 import { OPENAI_CODEX_PROVIDER } from "./store.ts";
 import { OpenAICodexResponseRuntime } from "./responses.ts";
+import type { OpenAICodexResponseRuntimeOptions } from "./responses.ts";
+import { OpenAICodexReasoningUpdates } from "./reasoning-updates.ts";
 import type {
   ModelCatalogEntry,
   ResponseApiPreferences,
@@ -33,6 +35,7 @@ import type {
 import type { FastModeRegistry } from "./fast-mode.ts";
 import {
   isSupportedOpenAICodexModel,
+  getOpenAICodexModelCapabilities,
   OpenAICodexModelCatalog,
 } from "./model-catalog.ts";
 
@@ -196,7 +199,10 @@ function withOpenAICodexLunaReserve(provider: Provider): Provider {
 }
 
 /** Keep bundled models as a fallback and discover new releases from Codex metadata. */
-export function createOpenAICodexModelProvider(requestFetch?: typeof globalThis.fetch): Provider {
+export function createOpenAICodexModelProvider(
+  requestFetch?: typeof globalThis.fetch,
+  credentials?: OpenAICodexCredentialStore,
+): Provider & { refreshCatalog(): Promise<boolean>; invalidateCatalog(): void } {
   const upstream = openaiCodexProvider(requestFetch);
   const provider = withOpenAICodexModelOrder(
     withCurrentOpenAICodexModels({
@@ -206,11 +212,22 @@ export function createOpenAICodexModelProvider(requestFetch?: typeof globalThis.
       ),
     })
   );
-  const catalog = new OpenAICodexModelCatalog(provider.getModels());
-  return withOpenAICodexLunaReserve({
+  const catalog = new OpenAICodexModelCatalog(
+    provider.getModels(), undefined,
+    credentials === undefined ? undefined : { credentials, fetch: requestFetch ?? globalThis.fetch },
+  );
+  const augmented = withOpenAICodexLunaReserve({
     ...provider,
     getModels: () => catalog.getModels(),
   });
+  return {
+    ...augmented,
+    async refreshCatalog() {
+      const previous = catalog.getModels();
+      return previous !== await catalog.refresh();
+    },
+    invalidateCatalog: () => catalog.invalidateRemote(),
+  };
 }
 
 /** Return a detached copy of the current Codex model catalog for settings. */
@@ -528,12 +545,17 @@ class OpenAICodexAdapter extends PiAiAdapter {
   constructor(
     options: ConstructorParameters<typeof PiAiAdapter>[0],
     private readonly responses: OpenAICodexResponseRuntime,
-    private readonly visibleModelIds?: () => readonly string[]
+    private readonly reasoning: OpenAICodexReasoningUpdates,
+    private readonly supportsReasoningUpdates: (model: string) => boolean,
+    private readonly refreshCatalog: (() => Promise<void>) | undefined,
+    private readonly knowsModel: (model: string) => boolean,
+    private readonly visibleModelIds: (() => readonly string[]) | undefined,
   ) {
     super(options);
   }
 
   override async listModels(provider: string) {
+    await this.refreshCatalog?.();
     const models = (await super.listModels(provider)).filter(
       (model) => model.id !== OPENAI_CODEX_LUNA_RESERVE_MODEL
     );
@@ -545,7 +567,8 @@ class OpenAICodexAdapter extends PiAiAdapter {
 
   private async *streamPrepared(
     stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>,
-    options: GenerateOptions
+    options: GenerateOptions,
+    supportsReasoningUpdates: boolean,
   ): AsyncIterable<StreamChunk> {
     const release =
       options.purpose === "compaction"
@@ -556,8 +579,11 @@ class OpenAICodexAdapter extends PiAiAdapter {
           )
         : undefined;
     try {
-      for await (const chunk of stream(migrateReplayHistory(options)))
-        yield chunk;
+      yield* this.reasoning.stream(
+        migrateReplayHistory(options),
+        (options.purpose === undefined || options.purpose === "compaction") && supportsReasoningUpdates,
+        stream,
+      );
     } finally {
       release?.();
     }
@@ -568,15 +594,30 @@ class OpenAICodexAdapter extends PiAiAdapter {
     model: string,
     signal?: AbortSignal
   ): Promise<PreparedAdapterCall> {
+    if (!this.knowsModel(model)) await this.refreshCatalog?.();
+    const supportsReasoningUpdates = this.supportsReasoningUpdates(model);
     const prepared = await super.prepareCall(provider, model, signal);
     return {
       model: prepared.model,
-      stream: (options) => this.streamPrepared(prepared.stream, options),
+      stream: (options) => this.streamPrepared(prepared.stream, options, supportsReasoningUpdates),
     };
   }
 
+  override async resolveModel(provider: string, model: string, signal?: AbortSignal) {
+    if (!this.knowsModel(model)) await this.refreshCatalog?.();
+    return await super.resolveModel(provider, model, signal);
+  }
+
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    yield* this.streamPrepared((next) => super.stream(next), options);
+    yield* this.streamPrepared(next => super.stream(next), options, this.supportsReasoningUpdates(options.model));
+  }
+
+  resetResponses(): void {
+    this.responses.reset();
+  }
+
+  closeResponses(): void {
+    this.responses.dispose();
   }
 }
 
@@ -595,17 +636,25 @@ export function createOpenAICodexAdapter(
   contextWindow?: () => number | null | undefined,
   requestFetch?: FetchFunction,
   fastModeDefault?: () => boolean,
-  modelProvider: Provider = createOpenAICodexModelProvider()
-): PiAiAdapter {
+  modelProvider: Provider = createOpenAICodexModelProvider(),
+  responseOptions: OpenAICodexResponseRuntimeOptions & { refreshCatalog?: () => Promise<void> } = {},
+): OpenAICodexAdapter {
   const provider = requestProvider(
     modelProvider,
     fastMode,
     fastModeDefault,
     requestFetch
   );
+  const reasoning = new OpenAICodexReasoningUpdates();
+  const capabilities = (model: string) => getOpenAICodexModelCapabilities(provider.getModels().find(entry => entry.id === model));
   const responses = new OpenAICodexResponseRuntime(
     responsePreferences,
-    requestFetch
+    requestFetch,
+    {
+      ...responseOptions,
+      usesResponsesLite: (_, model) => model.id !== OPENAI_CODEX_LUNA_RESERVE_MODEL && getOpenAICodexModelCapabilities(model).useResponsesLite,
+      transformPayload: reasoning.transformPayload,
+    },
   );
   const unset = Symbol("unset context window");
   let resolvedContextWindow: number | null | undefined | typeof unset = unset;
@@ -637,6 +686,8 @@ export function createOpenAICodexAdapter(
       // bounded without evicting normal image turns at an arbitrary 20MiB.
       maxRequestImageBytes: OPENAI_CODEX_PROMPT_IMAGE_INPUT_GUARD_BYTES,
       requestImageMaxBytes: OPENAI_CODEX_PROMPT_IMAGE_INPUT_GUARD_BYTES,
+      maxRequestImages: 50,
+      imageOffloadCountQuantum: 10,
       retryPolicy: OPENAI_CODEX_RETRY_POLICY,
       configuredMaxTokens: new Map(),
       modelErrors: new Map(),
@@ -669,6 +720,10 @@ export function createOpenAICodexAdapter(
       },
     },
     responses,
-    visibleModelIds
+    reasoning,
+    model => model !== OPENAI_CODEX_LUNA_RESERVE_MODEL && capabilities(model).supportsReasoningEffortUpdates,
+    responseOptions.refreshCatalog,
+    model => provider.getModels().some(entry => entry.id === model),
+    visibleModelIds,
   );
 }

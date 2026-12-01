@@ -49,6 +49,7 @@ describe("OpenAI Codex settings model catalog", () => {
       imageGenerationModel: "gpt-image-2",
     };
     let fastModeDefault = false;
+    let useCodexSearch = false;
     let automaticModelFallback = false;
     let authStatus = "signed-out";
     let proxy = { proxyMode: "off", proxyUrl: "" };
@@ -85,6 +86,12 @@ describe("OpenAI Codex settings model catalog", () => {
             useWebSocketContextReuse: false,
             useNativeCompaction: false,
           });
+        if (path.endsWith("/search-settings")) {
+          if (init?.method === "POST") {
+            useCodexSearch = (JSON.parse(String(init.body)) as { useCodexSearch: boolean }).useCodexSearch;
+          }
+          return json({ useCodexSearch });
+        }
         if (path.endsWith("/fast-mode-default")) {
           if (init?.method === "POST") {
             const patch = JSON.parse(String(init.body)) as Partial<{
@@ -256,6 +263,24 @@ describe("OpenAI Codex settings model catalog", () => {
     );
     expect(JSON.parse(String(fastModePost?.[1]?.body))).toEqual({
       fastModeDefault: true,
+    });
+
+    const searchToggle = await screen.findByRole<HTMLButtonElement>(
+      "switch",
+      { name: en.useCodexSearch }
+    );
+    expect(screen.getByText(en.useCodexSearchHint)).toBeDefined();
+    await waitFor(() => { expect(searchToggle.disabled).toBe(false); });
+    expect(searchToggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(searchToggle);
+    await waitFor(() => {
+      expect(searchToggle.getAttribute("aria-checked")).toBe("true");
+      expect(useCodexSearch).toBe(true);
+    });
+    fireEvent.click(searchToggle);
+    await waitFor(() => {
+      expect(searchToggle.getAttribute("aria-checked")).toBe("false");
+      expect(useCodexSearch).toBe(false);
     });
 
     const fallbackToggle = await screen.findByRole<HTMLButtonElement>(

@@ -46,6 +46,11 @@ export const en = {
   fastModeDefaultHint:
     "When enabled, every conversation uses 1.5× speed with faster quota consumption, without toggling the per-conversation ⚡ switch.",
   fastModeSettingsFailed: "Fast Mode settings could not be saved.",
+  useCodexSearch: "Use Codex search",
+  useCodexSearchHint:
+    "With a valid Codex sign-in, web_run replaces web_search and web_fetch starting with the next model call. A failed search restores web_fetch for that turn.",
+  searchSettingsLoadFailed: "Could not load search settings.",
+  searchSettingsSaveFailed: "Could not save search settings.",
   modelFallback: "Automatic model fallback",
   modelFallbackIntro:
     "Keep a conversation moving when OpenAI authorizes another model for this account.",
@@ -188,6 +193,11 @@ export const zh: { [Key in OpenAICodexSettingsKey]: string } = {
   fastModeDefaultHint:
     "开启后所有会话默认使用 1.5 倍速，额度消耗更快，无需逐会话点击 ⚡ 开关。",
   fastModeSettingsFailed: "无法保存 Fast Mode 设置。",
+  useCodexSearch: "使用 Codex 搜索",
+  useCodexSearchHint:
+    "Codex 登录有效时，从下一次模型调用起用 web_run 替换 web_search 和 web_fetch。搜索请求失败后，本轮恢复 web_fetch。",
+  searchSettingsLoadFailed: "无法加载搜索设置。",
+  searchSettingsSaveFailed: "无法保存搜索设置。",
   modelFallback: "自动模型回退",
   modelFallbackIntro:
     "当 OpenAI 明确为当前账号授权其他模型时，让会话自动继续。",

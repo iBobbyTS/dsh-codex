@@ -8,6 +8,7 @@ import { formatOpenAICodexResetAt } from '../src/client/OpenAICodexSettings.tsx'
 import { OpenAICodexQuotaIndicator } from '../src/client/OpenAICodexQuotaIndicator.tsx'
 import { en } from '../src/client/locales.ts'
 import type { OpenAICodexSettingsKey } from '../src/client/locales.ts'
+import { OPENAI_CODEX_USAGE_EVENTS_PATH } from '../src/auth-paths.ts'
 
 function t(key: OpenAICodexSettingsKey, params: Record<string, unknown> = {}): string {
   return Object.entries(params).reduce(
@@ -73,6 +74,28 @@ afterEach(() => {
 })
 
 describe('OpenAI Codex Composer weekly quota', () => {
+  it('refreshes immediately on a host quota invalidation and closes the stream on unmount', async () => {
+    let onmessage: ((event: { data: string }) => void) | undefined
+    const close = vi.fn()
+    vi.stubGlobal('EventSource', class {
+      constructor(path: string) { expect(path).toBe(OPENAI_CODEX_USAGE_EVENTS_PATH) }
+      set onmessage(listener: (event: { data: string }) => void) { onmessage = listener }
+      close = close
+    })
+    let remaining = 72.5
+    const fetchMock = vi.fn(async () => json({ status: 'signed-in', usage: usage(undefined, remaining) }))
+    vi.stubGlobal('fetch', fetchMock)
+    const directory = directoryStore(directoryState('gpt-5'))
+    const rendered = render(<OpenAICodexQuotaIndicator directory={directory} t={t} />)
+    expect((await screen.findByRole('status')).getAttribute('aria-label')).toContain('72.5%')
+    remaining = 62
+    onmessage?.({ data: 'changed' })
+    await waitFor(() => { expect(screen.getByRole('status').getAttribute('aria-label')).toContain('62%') })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    rendered.unmount()
+    expect(close).toHaveBeenCalledOnce()
+  })
+
   it('shows only for a GPT model on the exact OpenAI Codex provider', async () => {
     const resetAt = 1_735_689_600
     const fetchMock = vi.fn(async () => json({ status: 'signed-in', usage: usage(resetAt) }))

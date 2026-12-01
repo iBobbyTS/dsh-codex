@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { AuthInteraction } from '@earendil-works/pi-ai'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { EventEmitter } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +16,7 @@ import {
   OPENAI_CODEX_MODEL_CATALOG_SETTINGS_PATH,
   OPENAI_CODEX_MODEL_FALLBACK_SETTINGS_PATH,
   OPENAI_CODEX_PROXY_SETTINGS_PATH,
+  OPENAI_CODEX_SEARCH_SETTINGS_PATH,
   REMOTE_WEB_ORIGIN_NOT_TRUSTED,
   registerOpenAICodexAuthRoutes,
   trustedRequestDecision,
@@ -22,6 +24,7 @@ import {
 import type { OpenAICodexCredentialStore } from '../src/store.ts'
 import type { ImageToolPolicy, ImageToolPreferences } from '../src/tool-policy.ts'
 import { OpenAICodexTrustedOriginsStore } from '../src/trusted-origins.ts'
+import { OPENAI_CODEX_USAGE_EVENTS_PATH } from '../src/auth-paths.ts'
 import {
   OPENAI_CODEX_REAUTH_REQUIRED_MESSAGE,
   OpenAICodexReauthRequiredError,
@@ -81,6 +84,7 @@ function captureRoutes(
   proxySettings?: {
     proxyPreferences(): { proxyMode: 'off' | 'scoped' | 'global'; proxyUrl: string }
     updateProxyPreferences(patch: Partial<{ proxyMode: 'off' | 'scoped' | 'global'; proxyUrl: string }>): Promise<{ proxyMode: 'off' | 'scoped' | 'global'; proxyUrl: string }>
+    watchUsage?(listener: () => void): () => void
   },
 ): CapturedRoute[] {
   const routes: CapturedRoute[] = []
@@ -147,6 +151,87 @@ afterEach(async () => {
 })
 
 describe('OpenAI Codex Web OAuth boundary', () => {
+  it('persists the search preference from a trusted settings page while signed out', async () => {
+    let useCodexSearch = false
+    const updateSearch = vi.fn(async (preferences: { useCodexSearch: boolean }) => {
+      useCodexSearch = preferences.useCodexSearch
+      return { useCodexSearch }
+    })
+    const preferences = {
+      searchSnapshot: () => ({ useCodexSearch }),
+      updateSearch,
+    } as unknown as ImageToolPolicy
+    const route = captureRoutes(emptyTrustedOrigins, preferences)
+      .find(candidate => candidate.path === OPENAI_CODEX_SEARCH_SETTINGS_PATH)
+    if (route === undefined) throw new Error('search settings route was not registered')
+
+    const initial = response()
+    await route.handler(request({}), initial)
+    expect(initial.observed.status).toBe(200)
+    expect(JSON.parse(initial.observed.body ?? 'null')).toEqual({ useCodexSearch: false })
+
+    const untrusted = response()
+    await route.handler(request({
+      method: 'POST', origin: 'http://other.invalid', fetchSite: 'cross-site',
+      body: JSON.stringify({ useCodexSearch: true }),
+    }), untrusted)
+    expect(untrusted.observed.status).toBe(403)
+
+    for (const invalid of [{ useCodexSearch: 'true' }, { useCodexSearch: true, other: false }, {}]) {
+      const res = response()
+      await route.handler(request({ method: 'POST', body: JSON.stringify(invalid) }), res)
+      expect(res.observed.status).toBe(400)
+    }
+    expect(updateSearch).not.toHaveBeenCalled()
+
+    const accepted = response()
+    await route.handler(request({ method: 'POST', body: JSON.stringify({ useCodexSearch: true }) }), accepted)
+    expect(accepted.observed.status).toBe(200)
+    expect(JSON.parse(accepted.observed.body ?? 'null')).toEqual({ useCodexSearch: true })
+    expect(updateSearch).toHaveBeenCalledExactlyOnceWith({ useCodexSearch: true })
+  })
+
+  it('streams only same-origin quota invalidations and detaches after disconnect', async () => {
+    let notify: (() => void) | undefined
+    const unsubscribe = vi.fn()
+    const watchUsage = vi.fn((listener: () => void) => {
+      notify = listener
+      return unsubscribe
+    })
+    const proxyPreferences = () => ({ proxyMode: 'off' as const, proxyUrl: '' })
+    const route = captureRoutes(emptyTrustedOrigins, undefined, {
+      watchUsage,
+      proxyPreferences,
+      updateProxyPreferences: async () => proxyPreferences(),
+    }).find(candidate => candidate.path === OPENAI_CODEX_USAGE_EVENTS_PATH)
+    if (route === undefined) throw new Error('quota event route was not registered')
+
+    const rejected = response()
+    await route.handler(request({ origin: 'http://other.invalid', fetchSite: 'cross-site' }), rejected)
+    expect(rejected.observed.status).toBe(403)
+    expect(watchUsage).not.toHaveBeenCalled()
+
+    const headers = vi.fn()
+    const write = vi.fn(() => true)
+    const res = Object.assign(new EventEmitter(), {
+      writeHead: headers,
+      write,
+      end: vi.fn(),
+      destroyed: false,
+    })
+    try {
+      await route.handler(request({}), res as unknown as ServerResponse)
+      expect(headers).toHaveBeenCalledWith(200, expect.objectContaining({ 'content-type': 'text/event-stream; charset=utf-8' }))
+      expect(write).toHaveBeenCalledWith(': connected\n\n')
+      notify?.()
+      await vi.waitFor(() => { expect(write).toHaveBeenLastCalledWith('data: changed\n\n') })
+    } finally {
+      res.destroyed = true
+      res.emit('close')
+    }
+    expect(unsubscribe).toHaveBeenCalledOnce()
+  })
+
   it('serves and validates the three-state proxy settings', async () => {
     let current = { proxyMode: 'off' as 'off' | 'scoped' | 'global', proxyUrl: '' }
     const proxySettings = {

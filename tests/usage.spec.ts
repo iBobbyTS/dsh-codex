@@ -8,10 +8,13 @@ import {
   OPENAI_CODEX_USAGE_URL,
   isOpenAICodexReauthRequiredError,
   OpenAICodexReauthRequiredError,
+  parseOpenAICodexResponseRateLimits,
   parseOpenAICodexUsage,
+  parseOpenAICodexWebSocketRateLimits,
   readOpenAICodexRateLimits,
 } from '../src/usage.ts'
 import { OpenAICodexCredentialStore, OPENAI_CODEX_PROVIDER } from '../src/store.ts'
+import { OpenAICodexService } from '../src/service.ts'
 
 let root: string | undefined
 
@@ -72,6 +75,117 @@ async function authenticatedStore(): Promise<OpenAICodexCredentialStore> {
   await store.modify(OPENAI_CODEX_PROVIDER, () => Promise.resolve(credential))
   return store
 }
+
+function usageService(credentials: OpenAICodexCredentialStore, onAccountChanged?: () => void): OpenAICodexService {
+  return new OpenAICodexService({
+    credentials,
+    ...onAccountChanged === undefined ? {} : { onAccountChanged },
+    modifyReadImage: true,
+    shareImagegenWithOtherModels: true,
+    imageGenerationModel: 'gpt-image-2',
+    useWebSocketContextReuse: false,
+    useNativeCompaction: false,
+    contextWindow: null,
+    fastModeDefault: false,
+    automaticModelFallback: false,
+    proxyMode: 'off',
+    proxyUrl: '',
+    modelCatalog: [],
+  })
+}
+
+function liveHeaders(usedPercent: number): Headers {
+  return new Headers({
+    'x-codex-primary-used-percent': String(usedPercent),
+    'x-codex-primary-window-minutes': '10080',
+    'x-codex-primary-reset-at': '1735689600',
+  })
+}
+
+describe('OpenAI Codex in-band quota', () => {
+  it('parses independent valid buckets and ignores bad and unrelated headers', () => {
+    const headers = liveHeaders(7.5)
+    headers.set('x-codex-spark-secondary-used-percent', '0')
+    headers.set('x-codex-spark-secondary-window-minutes', '300')
+    headers.set('x-codex-spark-limit-name', 'Codex Spark')
+    headers.set('x-codex-secondary-used-percent', '102')
+    headers.set('x-codex-secondary-window-minutes', '300')
+    headers.set('x-ratelimit-remaining-requests', '50')
+    expect(parseOpenAICodexResponseRateLimits(headers)).toEqual([
+      { id: 'codex', windows: [{ remainingPercent: 92.5, windowSeconds: 604800, resetAt: 1735689600 }] },
+      { id: 'codex_spark', name: 'Codex Spark', windows: [{ remainingPercent: 100, windowSeconds: 18000 }] },
+    ])
+  })
+
+  it('handles named WebSocket rate limit frames and ignores non-rate-limit frames', () => {
+    expect(parseOpenAICodexWebSocketRateLimits({ type: 'response.completed' })).toEqual([])
+    expect(parseOpenAICodexWebSocketRateLimits({
+      type: 'codex.rate_limits',
+      metered_limit_name: ' Codex-Spark ',
+      rate_limits: {
+        primary: { used_percent: 28, window_minutes: 10080, reset_at: 1735689600 },
+        secondary: { used_percent: 99, window_minutes: -1 },
+      },
+    })).toEqual([{ id: 'codex_spark', windows: [{ remainingPercent: 72, windowSeconds: 604800, resetAt: 1735689600 }] }])
+  })
+
+  it('retains live updates from both transports that arrive during a quota read', async () => {
+    let completeRead: ((value: Response) => void) | undefined
+    const fetchMock = vi.fn(() => new Promise<Response>(resolve => { completeRead = resolve }))
+    vi.stubGlobal('fetch', fetchMock)
+    const service = usageService(await authenticatedStore())
+    const listener = vi.fn()
+    const unsubscribe = service.watchUsage(listener)
+    try {
+      const pending = service.usage()
+      await vi.waitFor(() => { expect(fetchMock).toHaveBeenCalledOnce() })
+      await service.observeResponseHeaders(liveHeaders(65), 'account-1')
+      await service.observeWebSocketEvent({
+        type: 'codex.rate_limits',
+        rate_limits: { primary: { used_percent: 66, window_minutes: 10080 } },
+      }, 'account-1')
+      expect(listener).toHaveBeenCalledTimes(2)
+      expect((await service.usage()).rateLimits[0]?.windows[0]?.remainingPercent).toBe(34)
+      completeRead?.(response(payload()))
+      const merged = await pending
+      expect(merged.rateLimits[0]?.windows).toEqual([
+        { remainingPercent: 34, windowSeconds: 604800 },
+        { remainingPercent: 59.5, windowSeconds: 18000 },
+      ])
+      expect(merged.credits?.balance).toBe('42.5')
+      expect(merged.individualLimit?.remaining).toBe('75')
+      expect(service.usageSnapshot()).toEqual(merged)
+      expect(fetchMock).toHaveBeenCalledOnce()
+    } finally {
+      unsubscribe()
+      await service.dispose()
+    }
+  })
+
+  it('clears account snapshots and ignores observations from former accounts', async () => {
+    const store = await authenticatedStore()
+    const accountChanged = vi.fn()
+    const service = usageService(store, accountChanged)
+    const listener = vi.fn()
+    const unsubscribe = service.watchUsage(listener)
+    try {
+      await service.observeResponseHeaders(liveHeaders(45), 'account-1')
+      expect(service.usageSnapshot()?.rateLimits[0]?.windows[0]?.remainingPercent).toBe(55)
+      await store.modify(OPENAI_CODEX_PROVIDER, current => Promise.resolve({ ...current as OAuthCredential, accountId: 'account-2' }))
+      service.accountChanged()
+      expect(accountChanged).toHaveBeenCalledOnce()
+      expect(service.usageSnapshot()).toBeUndefined()
+      await service.observeResponseHeaders(liveHeaders(49), 'account-1')
+      expect(service.usageSnapshot()).toBeUndefined()
+      expect(listener).toHaveBeenCalledTimes(2)
+      await service.observeResponseHeaders(liveHeaders(99), 'account-2')
+      expect(service.usageSnapshot()?.rateLimits[0]?.windows[0]?.remainingPercent).toBe(1)
+    } finally {
+      unsubscribe()
+      await service.dispose()
+    }
+  })
+})
 
 describe('OpenAI Codex usage', () => {
   it('projects rolling percentages and exact provider-supported balances', () => {

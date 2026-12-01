@@ -2,6 +2,30 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import { OpenAICodexCatalogAuthorizationError, OpenAICodexRemoteCatalog } from "./model-catalog-remote.ts";
+import type { OpenAICodexRemoteCatalogOptions } from "./model-catalog-remote.ts";
+
+const REMOTE_CATALOG_TTL_MS = 5 * 60_000;
+const REMOTE_CATALOG_RETRY_MS = 60_000;
+
+/** Model-specific capabilities advertised by the Codex catalog. */
+export interface OpenAICodexModelCapabilities {
+  readonly useResponsesLite: boolean;
+  readonly supportsReasoningEffortUpdates: boolean;
+}
+
+/** pi-ai model carrying optional, provider-owned metadata. */
+export type OpenAICodexModel = Model<Api> & { readonly codex?: OpenAICodexModelCapabilities };
+
+const DEFAULT_CAPABILITIES: OpenAICodexModelCapabilities = Object.freeze({
+  useResponsesLite: false,
+  supportsReasoningEffortUpdates: false,
+});
+
+/** Read capability flags without inferring support from the model's name. */
+export function getOpenAICodexModelCapabilities(model: Model<Api> | undefined): OpenAICodexModelCapabilities {
+  return (model as OpenAICodexModel | undefined)?.codex ?? DEFAULT_CAPABILITIES;
+}
 
 /** Keep retired GPT generations out while allowing later and non-versioned routes. */
 export function isSupportedOpenAICodexModel(id: string): boolean {
@@ -31,14 +55,14 @@ function positiveInteger(value: unknown): value is number {
 export function mergeOpenAICodexModels(
   bundled: readonly Model<Api>[],
   document: unknown
-): readonly Model<Api>[] {
+): readonly OpenAICodexModel[] {
   const filtered = bundled.filter((model) => isSupportedOpenAICodexModel(model.id));
   const available = filtered.length === bundled.length ? bundled : filtered;
   const entries = record(document)?.["models"];
   const transport = available[0];
   if (!Array.isArray(entries) || transport === undefined) return available;
   const known = new Map(available.map(model => [model.id, model]));
-  const discovered = new Map<string, Model<Api>>();
+  const discovered = new Map<string, OpenAICodexModel>();
   for (const value of entries) {
     const entry = record(value);
     const id = entry?.["slug"];
@@ -83,6 +107,10 @@ export function mergeOpenAICodexModels(
       input,
       reasoning: efforts === undefined ? existing?.reasoning ?? true : efforts.length > 0,
       ...(efforts === undefined ? {} : { thinkingLevelMap }),
+      codex: Object.freeze({
+        useResponsesLite: entry["use_responses_lite"] === true,
+        supportsReasoningEffortUpdates: entry["supports_reasoning_effort_updates"] === true,
+      }),
     });
   }
   if (discovered.size === 0) return available;
@@ -96,19 +124,94 @@ export function mergeOpenAICodexModels(
 /** Reload changed metadata without invalidating in-flight request snapshots. */
 export class OpenAICodexModelCatalog {
   private signature: string | undefined;
-  private current: readonly Model<Api>[];
-  private readonly bundled: readonly Model<Api>[];
+  private current: readonly OpenAICodexModel[];
+  private readonly bundled: readonly OpenAICodexModel[];
+  private readonly remote: OpenAICodexRemoteCatalog | undefined;
+  private remoteSnapshot: {
+    readonly key: string;
+    readonly credentialSignature: string;
+    readonly models: readonly OpenAICodexModel[];
+  } | undefined;
+  private nextAttempt: { readonly key: string; readonly after: number } | undefined;
+  private pending: {
+    readonly controller: AbortController;
+    readonly result: Promise<readonly OpenAICodexModel[]>;
+  } | undefined;
 
   constructor(
     bundled: readonly Model<Api>[],
-    private readonly filename = openAICodexModelsCachePath()
+    private readonly filename = openAICodexModelsCachePath(),
+    remote?: OpenAICodexRemoteCatalogOptions,
   ) {
     const available = bundled.filter((model) => isSupportedOpenAICodexModel(model.id));
     this.bundled = available.length === bundled.length ? bundled : available;
     this.current = this.bundled;
+    this.remote = remote === undefined ? undefined : new OpenAICodexRemoteCatalog(remote);
   }
 
-  getModels(): readonly Model<Api>[] {
+  /** Read today's best catalog without waiting for network I/O. */
+  getModels(): readonly OpenAICodexModel[] {
+    const snapshot = this.remoteSnapshot;
+    if (snapshot !== undefined && this.remote?.credentialSignature() === snapshot.credentialSignature) {
+      return snapshot.models;
+    }
+    return this.readLocalModels();
+  }
+
+  /** Invalidate in-memory official metadata on sign-in, sign-out, or service disposal. */
+  invalidateRemote(): void {
+    this.pending?.controller.abort();
+    this.pending = undefined;
+    this.remoteSnapshot = undefined;
+    this.nextAttempt = undefined;
+  }
+
+  /** Refresh authenticated model discovery, reusing one in-flight request and the last valid snapshot. */
+  refresh(): Promise<readonly OpenAICodexModel[]> {
+    if (this.remote === undefined) return Promise.resolve(this.getModels());
+    if (this.pending !== undefined) return this.pending.result;
+    const controller = new AbortController();
+    const result = this.refreshRemote(this.remote, controller.signal).finally(() => {
+      if (this.pending?.controller === controller) this.pending = undefined;
+    });
+    this.pending = { controller, result };
+    return result;
+  }
+
+  private async refreshRemote(remote: OpenAICodexRemoteCatalog, signal: AbortSignal): Promise<readonly OpenAICodexModel[]> {
+    let refreshKey: string | undefined;
+    try {
+      const identity = await remote.identity();
+      if (signal.aborted) return this.getModels();
+      if (identity === undefined) {
+        this.remoteSnapshot = undefined;
+        this.nextAttempt = undefined;
+      } else {
+        refreshKey = identity.key;
+        if (this.remoteSnapshot?.key !== identity.key) this.remoteSnapshot = undefined;
+        else this.remoteSnapshot = { ...this.remoteSnapshot, credentialSignature: identity.signature };
+        if (this.nextAttempt?.key === identity.key && this.nextAttempt.after > Date.now()) return this.getModels();
+
+        const fetched = await remote.fetch(identity, signal);
+        if (signal.aborted) return this.getModels();
+        if (this.remoteSnapshot?.key !== fetched.identity.key) this.remoteSnapshot = undefined;
+        refreshKey = fetched.identity.key;
+        const models = mergeOpenAICodexModels(this.bundled, fetched.document);
+        if (models === this.bundled) throw new Error("OpenAI Codex catalog had no usable models");
+
+        this.remoteSnapshot = { key: refreshKey, credentialSignature: fetched.identity.signature, models };
+        this.nextAttempt = { key: refreshKey, after: Date.now() + REMOTE_CATALOG_TTL_MS };
+      }
+    } catch (error: unknown) {
+      if (!signal.aborted) {
+        if (refreshKey === undefined || error instanceof OpenAICodexCatalogAuthorizationError) this.remoteSnapshot = undefined;
+        this.nextAttempt = refreshKey === undefined ? undefined : { key: refreshKey, after: Date.now() + REMOTE_CATALOG_RETRY_MS };
+      }
+    }
+    return this.getModels();
+  }
+
+  private readLocalModels(): readonly OpenAICodexModel[] {
     try {
       const stat = statSync(this.filename);
       if (!stat.isFile() || stat.size > 10 * 1024 * 1024) return this.current;
