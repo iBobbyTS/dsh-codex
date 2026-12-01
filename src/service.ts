@@ -18,7 +18,6 @@ import type {
   ImageToolPreferences,
   ModelCatalogEntry,
   ModelCatalogSettings,
-  ModelFallbackPreferences,
   ResponseApiPreferences,
   SearchPreferences,
 } from "./tool-policy.ts";
@@ -56,7 +55,6 @@ export interface OpenAICodexServiceOptions
     ResponseApiPreferences,
     ContextWindowPreferences,
     FastModePreferences,
-    ModelFallbackPreferences,
     ProxyPreferences {
   credentialFile?: string;
   credentials?: OpenAICodexCredentialStore;
@@ -175,15 +173,15 @@ export class OpenAICodexService {
   }
 
   /** Read current subscription limits without issuing a model request. */
-  async usage(forceRefresh = false): Promise<OpenAICodexUsage> {
+  async usage(): Promise<OpenAICodexUsage> {
     const startedGeneration = this.usageGeneration;
     const accountId = await this.storedAccountId();
     if (startedGeneration !== this.usageGeneration) throw new Error('OpenAI Codex account changed while loading usage');
     this.syncUsageAccount(accountId);
     if (accountId === undefined) throw new Error('OpenAI Codex is signed out');
     const now = Date.now();
-    const live = !forceRefresh && this.liveUsageExpiresAt > now ? this.lastUsage : undefined;
-    if (!forceRefresh && this.usageCache !== undefined && this.usageCache.expiresAt > now) {
+    const live = this.liveUsageExpiresAt > now ? this.lastUsage : undefined;
+    if (this.usageCache !== undefined && this.usageCache.expiresAt > now) {
       return live ?? await this.usageCache.request;
     }
     if (live !== undefined && this.usageReadStartedAt + USAGE_BACKGROUND_REFRESH_MS > now) return live;
@@ -213,11 +211,6 @@ export class OpenAICodexService {
         if (this.usageCache?.request === request) {
           this.usageCache = undefined;
           if (isOpenAICodexReauthRequiredError(error) && this.lastUsage !== undefined) this.clearUsage(accountId);
-          else if (forceRefresh) {
-            // Keep valid live windows if a separate account read is temporarily unavailable.
-            this.fullUsage = undefined;
-            this.lastUsage = this.observedWindows.size === 0 ? undefined : this.mergedUsage();
-          }
         }
         throw error;
       });
@@ -308,11 +301,6 @@ export class OpenAICodexService {
     return { ...this.fullUsage, rateLimits: [...limits.values()] };
   }
 
-  /** Last successful account snapshot, used without delaying a healthy model request. */
-  usageSnapshot(): OpenAICodexUsage | undefined {
-    return this.lastUsage;
-  }
-
   imagePreferences(): ImageToolPreferences {
     return this.policy.snapshot();
   }
@@ -355,16 +343,6 @@ export class OpenAICodexService {
     patch: Partial<FastModePreferences>
   ): Promise<FastModePreferences> {
     return this.policy.updateFastMode(patch);
-  }
-
-  modelFallbackPreferences(): ModelFallbackPreferences {
-    return this.policy.modelFallbackSnapshot();
-  }
-
-  updateModelFallbackPreferences(
-    patch: Partial<ModelFallbackPreferences>
-  ): Promise<ModelFallbackPreferences> {
-    return this.policy.updateModelFallback(patch);
   }
 
   modelCatalogSettings(): ModelCatalogSettings {

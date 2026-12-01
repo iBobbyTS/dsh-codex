@@ -11,7 +11,6 @@ import {
   OPENAI_CODEX_HIGH_DETAIL_MAX_PATCHES,
   OPENAI_CODEX_HIGH_DETAIL_MAX_DIMENSION,
   OPENAI_CODEX_IMAGE_PATCH_SIZE,
-  OPENAI_CODEX_LUNA_RESERVE_MODEL,
   OPENAI_CODEX_PROMPT_IMAGE_INPUT_GUARD_BYTES,
   OPENAI_CODEX_REQUEST_IMAGE_PIXEL_BUDGET,
   OPENAI_CODEX_RETRY_POLICY,
@@ -33,10 +32,8 @@ function fixtureProvider() {
       slug, visibility: "list",
     })),
   });
-  const luna = models.find(model => model.id === "gpt-5.6-luna")!;
   const provider = openaiCodexProvider();
-  const entries = [...models, { ...luna, id: OPENAI_CODEX_LUNA_RESERVE_MODEL, name: "Luna Reserve" }];
-  return { ...provider, getModels: () => entries };
+  return { ...provider, getModels: () => models };
 }
 
 describe("OpenAI Codex adapter policy", () => {
@@ -44,7 +41,6 @@ describe("OpenAI Codex adapter policy", () => {
     const defaults = Config({});
     expect(defaults.models.get()).toBeUndefined();
     expect(defaults.contextWindow.get()).toBeUndefined();
-    expect(defaults.automaticModelFallback.get()).toBe(false);
     expect(defaults.proxyMode.get()).toBe("off");
     expect(defaults.proxyUrl.get()).toBe("");
     const configured = Config({ models: [], contextWindow: 512_000 });
@@ -58,7 +54,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false })
+      () => ({ reasoningSummary: "auto", useNativeCompaction: false })
     );
     const profile = (
       adapter as unknown as {
@@ -131,7 +127,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => store,
-      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false })
+      () => ({ reasoningSummary: "auto", useNativeCompaction: false })
     );
     const resolved = (
       adapter as unknown as {
@@ -161,7 +157,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false })
+      () => ({ reasoningSummary: "auto", useNativeCompaction: false })
     );
 
     expect(adapter.providerRetryPolicy(OPENAI_CODEX_PROVIDER)).toBe(
@@ -186,7 +182,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
+      () => ({ reasoningSummary: "auto", useNativeCompaction: false }),
       undefined,
       () => ["gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-terra"],
       undefined, undefined, undefined, fixtureProvider()
@@ -206,36 +202,16 @@ describe("OpenAI Codex adapter policy", () => {
     });
   });
 
-  it("keeps Luna Reserve hidden while borrowing Luna's image and reasoning capabilities", async () => {
+  it("does not synthesize a route for a historical Luna Reserve selection", async () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
+      () => ({ reasoningSummary: "auto", useNativeCompaction: false }),
       undefined, undefined, undefined, undefined, undefined, fixtureProvider()
     );
 
-    expect(
-      (await adapter.listModels(OPENAI_CODEX_PROVIDER)).some(
-        (model) => model.id === OPENAI_CODEX_LUNA_RESERVE_MODEL
-      )
-    ).toBe(false);
-    const [luna, reserve] = await Promise.all([
-      adapter.resolveModel(OPENAI_CODEX_PROVIDER, "gpt-5.6-luna"),
-      adapter.resolveModel(
-        OPENAI_CODEX_PROVIDER,
-        OPENAI_CODEX_LUNA_RESERVE_MODEL
-      ),
-    ]);
-    expect(reserve).toMatchObject({
-      id: OPENAI_CODEX_LUNA_RESERVE_MODEL,
-      name: "Luna Reserve",
-      inputModalities: expect.arrayContaining(["text", "image"]),
-      context: luna.context,
-      reasoning: luna.reasoning,
-    });
-    expect(openAICodexModelCatalog().some(
-      (model) => model.id === OPENAI_CODEX_LUNA_RESERVE_MODEL
-    )).toBe(false);
+    await expect(adapter.resolveModel(OPENAI_CODEX_PROVIDER, "gpt-reserve"))
+      .rejects.toMatchObject({ code: "UNKNOWN_MODEL" });
   });
 
   it("rotates snapshot-consistent profiles when the client-side capacity changes", async () => {
@@ -243,7 +219,7 @@ describe("OpenAI Codex adapter policy", () => {
     const adapter = createOpenAICodexAdapter(
       signedOutCredentials(),
       () => undefined,
-      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
+      () => ({ reasoningSummary: "auto", useNativeCompaction: false }),
       undefined,
       undefined,
       () => contextWindow,
@@ -295,14 +271,6 @@ describe("OpenAI Codex adapter policy", () => {
       adapter.resolveModel(OPENAI_CODEX_PROVIDER, "gpt-5.6-sol")
     ).resolves.toMatchObject({
       context: { contextWindow: 512_000 },
-    });
-    await expect(
-      adapter.resolveModel(
-        OPENAI_CODEX_PROVIDER,
-        OPENAI_CODEX_LUNA_RESERVE_MODEL
-      )
-    ).resolves.toMatchObject({
-      context: { contextWindow: 300_000 },
     });
   });
 

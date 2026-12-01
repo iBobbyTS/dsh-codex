@@ -13,11 +13,9 @@
 - 可实时覆盖 dsh 用于上下文用量显示与压缩策略的客户端窗口容量
 - 经标准 LLM 服务运行的流式响应、工具调用、推理回放、提示词缓存与 dsh 压缩
 - 可选的 `web_run` 工具，使用 Codex 独立联网搜索
-- 为 Harness 现有 `read_image` 工具增加可选的 HTTP(S) URL 输入
 - 可选择 GPT Image 后端的 `imagegen` 工具，支持工作区／会话参考图和自动工作区输出
 - 复用 dsh Web 输入框的粘贴和拖放图片能力
 - 在 Web 输入框提供按会话生效的 Fast Mode 开关与紧凑的每周额度指示器
-- 可选的后端授权模型恢复，包括隐藏的 Luna Reserve 路由
 - 可选择仅 Codex 或整个进程范围的三态 HTTP(S) 代理设置
 
 ChatGPT 订阅认证与按量计费的 OpenAI API 是不同产品。本插件只使用 ChatGPT Codex 后端，不会把订阅转换成通用 OpenAI API 凭据。
@@ -53,13 +51,13 @@ dsh plugin --profile web exec dsh-codex logout
 dsh plugin --profile dsh-tui add dsh-codex
 ```
 
-重新启动 TUI 后，`/model` 会列出 `openai-codex` 的模型；没有显式模型配置或已保存选择时，TUI 会采用 bundle 注册的 `gpt-5.6-sol`。`/codex status|login|logout|usage|config` 用于管理账号与查看配置；`/codex set backend-fallback on|off` 控制自动模型恢复，其余开关可通过 `/codex set` 查看。`/codex login` 会给出浏览器链接，远端终端可用 `/codex login device` 获取设备码。TUI 的 `/settings` 也通过同一个 dsh 设置命名空间编辑 Codex 的标量设置；模型可见性与代理 URL 仍在 Web 设置页编辑。两个界面共用凭据和实时偏好。
+重新启动 TUI 后，`/model` 会列出 `openai-codex` 的模型。没有显式模型配置或已保存选择时，TUI 会采用 bundle 注册的 `gpt-5.6-sol`。`/codex status|login|logout|usage|config` 用于管理账号与查看配置，可用开关可通过 `/codex set` 查看。`/codex login` 会给出浏览器链接，远端终端可用 `/codex login device` 获取设备码。TUI 的 `/settings` 也通过同一个 dsh 设置命名空间编辑 Codex 的标量设置。模型可见性与代理 URL 在 Web 设置页编辑。两个界面共用凭据和实时偏好。
 
 Codex、Claude Code 及其他自动化 agent 应直接遵循 [INSTALL.md](INSTALL.md)。它是一份完整且可重复执行的 runbook，不要求安装者阅读源码或设计文档。
 
 bundle 会为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`。dsh settings 中已经保存的模型仍然优先；模型选择器可以切换到当前账号可用的其他 Codex 模型。
 
-自动模型回退默认关闭。DSH 0.2.2-rc.5 会固定已准备步骤的模型。请保持自动回退关闭，达到额度上限后可通过模型选择器切换。
+达到模型额度上限后，可通过模型选择器切换。
 
 ## 模型目录
 
@@ -94,7 +92,7 @@ bundle 会为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`。dsh settings �
 打开 **设置 → OpenAI Codex → 网络代理**，可以选择三种范围：
 
 - **跟随 dsh** 不由插件覆盖网络设置；Codex 继承 dsh 启动时已经配置的进程级代理。
-- **仅 Codex** 把所选代理用于 Codex 模型 SSE 请求、原生压缩、独立搜索、生图、额度读取，以及从设置页或 TUI 发起的 OAuth 登录和刷新；Codex WebSocket 与 HTTP 共用此代理，独立 CLI 登录遵循进程策略。
+- **仅 Codex** 把所选代理用于 Codex 模型的 WebSocket 和 HTTP 请求、原生压缩、独立搜索、生图、额度读取，以及从设置页或 TUI 发起的 OAuth 登录和刷新。独立 CLI 登录遵循进程策略。
 - **整个 dsh** 把代理应用到整个进程，并覆盖 OAuth；其他插件的请求也会受影响。关闭后会恢复插件覆盖前的宿主策略。
 
 代理 URL 支持 `http://` 与 `https://`。留空时依次使用 `DSH_CODEX_PROXY`，以及标准的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 与 `NO_PROXY` 环境变量。默认模式是 **跟随 dsh**，因此安装插件不会静默改变整个进程的 dispatcher。
@@ -105,15 +103,13 @@ bundle 会为新建 agent 选择 `openai-codex` / `gpt-5.6-sol`。dsh settings �
 
 - 在 Web 输入框中按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴图片，或把图片拖入输入框；
 - 在 Windows 上的适配版 dsh-tui 按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴剪贴板图片，或输入 `@相对/图片.png`；剪贴板图片直接进入附件库，路径图片由当前 workspace 的文件系统读取；
-- 让模型调用 `read_image`：工作区图片使用 `file_path`，HTTP(S) 图片使用 `url`；
+- 让模型调用 Harness 自带的 `read_image` 读取工作区图片；
 - 在当前 dsh 附件限制内支持 PNG、JPEG、WebP 与 GIF；
 - 只有明确声明支持图片输入的模型才能接收图片。
 
 任何支持视觉输入的当前对话模型都可以使用 `imagegen`。当前模型只需编写普通提示词，并在 `referenced_image_paths` 与 `num_last_images_to_include` 中选择一种参考图来源；插件从 `ctx.fs` 或附件存储读取字节，再发送给配置的 GPT Image 后端。模型不会输出 base64。可以用 `transparent_background: true` 请求透明背景，或用 `gif` 请求循环动画。`gif.frame_count` 支持 2–16 帧，`gif.frame_duration_ms` 支持 20–2000 毫秒。结果会保留后端提供的请求 ID、生成 ID 和图片元数据。原图写入 `output_path`，省略时在工作区生成唯一的 `.png` 或 `.gif` 文件。DSH 会为 GIF 保存静态附件预览。本地保存能力包含在本插件中；当工作区由 `dsh-remote-ssh` 管理时，远程插件负责 AHP 写入路径。
 
-设置页可选择 `gpt-image-2`（当前 Codex 默认）、`gpt-image-2.5`、`gpt-image-2.5-sunburst` 或 `gpt-image-2.5-flare`，并提供独立的 **增强 read_image** 与 **允许其他模型使用生图** 开关，两个开关默认开启。关闭第一项会撤销插件的 agent-scope 覆盖，恢复 Harness 原本只接受本地路径的 `read_image` Schema。关闭第二项后，Codex 视觉模型仍可使用 `imagegen`，其他模型提供方的调用会在执行入口被拒绝。
-
-`read_image` 在返回实际图片块之前，会先验证图片并把字节持久化为 dsh 附件。本地路径原样委托给 Harness，继续沿用当前文件系统和沙箱行为；URL 扩展会限制重定向次数与下载字节数，拒绝内嵌凭据和本地／私网／特殊网络目标，并在每一跳把连接固定到已经验证的公网地址。
+设置页可选择 `gpt-image-2`（当前 Codex 默认）、`gpt-image-2.5`、`gpt-image-2.5-sunburst` 或 `gpt-image-2.5-flare`。**允许其他模型使用生图** 默认开启。关闭后，只有 Codex 视觉模型可以使用 `imagegen`。
 
 对符合条件的 Codex GPT 会话，Web 输入框还会显示仅对当前会话生效的 Fast Mode 开关。开启后，远端模型目录支持 Fast 的模型会收到 `service_tier: "priority"` 和对应的路由提示。旁边的额度条显示每周额度和重置时间。Responses 的 HTTP 响应头或 WebSocket 事件返回新额度时，界面会即时刷新。设置页另有默认关闭的 **默认强制开启 1.5 倍速** 开关，开启后会为支持 Fast 的模型统一请求该档位，额度消耗更快。
 
@@ -147,12 +143,11 @@ dsh-codex 0.3.0 不再写入已停用的 `web/openai-codex-search-llm-request` �
 
 设置页的**推理摘要**支持自动（默认）、简短、详细和关闭。已有会话从下一次模型调用生效。摘要样式与思考档位独立设置。
 
-以下两个开关默认关闭，仅作用于 `openai-codex`：
+Codex 模型默认使用 WebSocket，保持 `store: false`。当同一连接可以续接上一个响应时，请求携带 `previous_response_id` 并只发送新增输入。新连接或上下文无法续接时发送完整输入。触发传输回退后，该会话继续使用 HTTP/SSE。
 
-- **WebSocket 上下文复用**：保持 `store: false`，首次推理前可发送 `generate: false` 预热 Codex 连接。同一会话继续复用连接，且下一轮与已有上下文严格衔接时，请求会通过 `previous_response_id` 只发送新增输入；历史改写、压缩、Fork、连接中断或进程重启后会自动发送完整上下文。关闭开关时，普通轮次使用 SSE，每次都发送 Harness 完整上下文。
-- **原生 Responses 压缩**：按 Codex 当前的 V2 流程，把现有历史和一个 `compaction_trigger` item 发给 `codex/responses`。近期客户端消息与返回的加密 compaction item 会一起保存在 Harness 检查点中，并在后续 Codex 请求发送前还原；关闭开关不会破坏已经生成的检查点。V2 压缩不可用或请求失败时，同一次调用会自动回退到原来的 Harness 模型摘要。
+**原生 Responses 压缩**默认关闭，此时 `dsh-compaction-basic` 使用文本摘要。开启后按 Codex V2 流程，把现有历史和一个 `compaction_trigger` item 发给 `codex/responses`。近期客户端消息与返回的加密 compaction item 一起保存在 Harness 检查点中，并在后续 Codex 请求发送前还原。关闭开关后，已有检查点仍可读取。V2 压缩不可用或请求失败时，同一次调用会回退到 Harness 模型摘要。
 
-两个开关互相独立。默认配置使用 SSE 和 `dsh-compaction-basic` 的文本摘要路径。请求推理摘要时启用顺序交付，后端返回路由令牌时在同一轮复用。模型声明支持 Responses Lite 时，插件使用其请求格式。
+请求推理摘要时启用顺序交付，后端返回路由令牌时在同一轮复用。模型声明支持 Responses Lite 时，插件使用其请求格式。
 
 会话运行时修改模型选择器里的思考档位，会在下一次模型调用生效。支持的 Codex 模型通过 `configuration_update` 保存档位变更，同时保留请求的起始档位以便复用缓存。已在生成中的调用继续使用原档位。
 

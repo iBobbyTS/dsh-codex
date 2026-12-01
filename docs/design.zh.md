@@ -6,7 +6,7 @@ Status: implemented
 
 ## 范围
 
-`dsh-codex` 是标准 DeepSeek Harness bundle。它在不修改 dsh 源码的前提下提供 ChatGPT OAuth、带客户端上下文窗口覆盖的 Codex 模型目录、Codex 独立搜索提供方、浏览器账号设置、可选的 `read_image` URL 扩展与 `imagegen`。当前 dsh profile 继续负责 agent loop、附件、文件系统策略、工具、权限、压缩与 Web 输入框。
+`dsh-codex` 是标准 DeepSeek Harness bundle。它在不修改 dsh 源码的前提下提供 ChatGPT OAuth、带客户端上下文窗口覆盖的 Codex 模型目录、Codex 独立搜索提供方、浏览器账号设置与 `imagegen`。当前 dsh profile 继续负责 agent loop、附件、文件系统策略、工具、权限、压缩与 Web 输入框。
 
 ## 认证
 
@@ -20,17 +20,15 @@ Status: implemented
 
 bundle 使用公开的 `PiAiAdapter` 以及随附的 `openai-codex` provider 和模型目录。凭据解析器会刷新 OAuth 状态，并把所得 bearer token 作为显式的单次请求凭据传入。它不会发现环境中的 API Key，也不依赖 dsh 的私有适配器辅助函数。按会话维护的 Fast Mode registry 只会为 Web 输入框中已开启开关的会话加入 `service_tier: priority`。升级到 rc.7 后，adapter 还会在读取历史时把旧版 pi-ai replay envelope 提升为当前 response／block 结构，从而保留已有会话的原生 reasoning 与 tool 元数据。
 
-账号额度端点提供额度窗口、预付余额、工作区上限和现有回退指令。Responses 响应头和 WebSocket 的 `codex.rate_limits` 更新当前账号的额度窗口。Web 宿主发送同源变更通知，由界面重新读取状态。
+账号额度端点提供额度窗口、预付余额和工作区上限。Responses 响应头和 WebSocket 的 `codex.rate_limits` 更新当前账号的额度窗口。Web 宿主发送同源变更通知，由界面重新读取状态。
 
-自动回退默认关闭。现有钩子仍受 DSH 0.2.2-rc.5 固定步骤模型的限制。
-
-因此，普通轮次与 `dsh-compaction-basic` 都经过标准 LLM 服务。消息转换、流式输出、工具调用、图片附件解析、用量、溢出分类、加密推理回放和取消仍由适配器负责。Codex 请求始终使用 `store: false`，所以回放数据及完整的工具调用／结果配对保存在 Harness session 中，不依赖服务端持久化的 response id。
+普通轮次与 `dsh-compaction-basic` 都经过标准 LLM 服务。消息转换、流式输出、工具调用、图片附件解析、用量、溢出分类、加密推理回放和取消仍由适配器负责。Codex 请求始终使用 `store: false`，所以回放数据及完整的工具调用／结果配对保存在 Harness session 中，不依赖服务端持久化的 response id。
 
 设置存储按模型保存上下文窗口覆盖值，原有全局覆盖值可作为兜底。下一次解析模型时，adapter 通过模型描述符将有效容量传给 DSH 的用量显示、溢出判断和压缩阈值。
 
-关闭 WebSocket 上下文复用时，普通调用走 SSE。开启后，插件建立专用连接并在推理前预热。只有请求选项一致且输入严格延续缓存前缀时，插件才发送 `previous_response_id`，否则发送完整上下文。Codex 返回的路由令牌按轮次、账号和模型隔离。插件按模型能力启用 Responses Lite，并在采用新档位的首个步骤记录变更，后续以 `configuration_update` 回放。
+普通 Codex 请求默认使用 WebSocket。Harness 启动 agent 时，插件可以提前建连，并在首次请求前用已准备好的指令和工具预热一次。历史及相关请求设置允许在同一连接上续接时，插件发送 `previous_response_id` 和新增输入。后端拒绝续接时，插件重连并发送完整输入。握手返回 HTTP 426、达到消息大小上限或耗尽重试次数时，该会话改用 HTTP/SSE。路由令牌按轮次和账号隔离。插件按模型能力启用 Responses Lite，并在采用新档位的首个步骤记录变更，后续以 `configuration_update` 回放。
 
-原生压缩模式在 `GenerateOptions.purpose === 'compaction'` 时去掉 `dsh-compaction-basic` 追加的私有摘要指令，按 Codex V2 流程通过普通 `codex/responses` 流发送请求：在历史末尾追加 `compaction_trigger`，并接收唯一的加密 `compaction` 输出 item。近期客户端消息和该输出会以插件标记封装成文本，让现有 compaction 事务继续负责范围校验、事件和表层替换。普通 Codex 请求构建完成后，adapter 会把该标记替换回原生 items；这项还原不依赖开关当前是否开启，因此检查点可以跨重启并在关闭实验后继续使用。V2 请求失败会在 provider 事件对外发出前切换到普通 SSE 摘要请求，并带上完整的 Harness 压缩提示词。
+原生压缩模式在 `GenerateOptions.purpose === 'compaction'` 时去掉 `dsh-compaction-basic` 追加的私有摘要指令，按 Codex V2 流程通过普通 `codex/responses` 流发送请求：在历史末尾追加 `compaction_trigger`，并接收唯一的加密 `compaction` 输出 item。近期客户端消息和该输出会以插件标记封装成文本，让现有 compaction 事务继续负责范围校验、事件和表层替换。普通 Codex 请求构建完成后，adapter 会把该标记替换回原生 items；这项还原不依赖开关当前是否开启，因此检查点可以跨重启并在关闭实验后继续使用。V2 请求失败会在 provider 事件对外发出前通过会话当前的传输方式发送摘要请求，并带上完整的 Harness 压缩提示词。
 
 ChatGPT Codex 路由不会执行普通 Responses 的输出 token 上限。压缩仍使用模型目录中的上下文容量与标准检查点替换，但配置的摘要 token 上限无法在此路由由服务端强制执行。
 
@@ -38,17 +36,13 @@ ChatGPT Codex 路由不会执行普通 Responses 的输出 token 上限。压缩
 
 Codex 模型从 provider 目录继承其声明的输入模态。现有 dsh Web 输入框已经会把粘贴或拖放的图片转换为持久附件，因此浏览器插件只增加账号设置，不替换输入框。
 
-开关启用时，插件会在 agent scope 注册一个定义，覆盖 Harness 现有的 `read_image`。它保留 `file_path`，并在 Schema 中增加与之互斥的 `url` 输入。本地调用委托给原定义，继续沿用其文件系统提供方、沙箱策略、观察事件、校验和远程工作区行为。URL 调用拒绝内嵌凭据，以及所有本地、私网、文档、组播或其他特殊网络地址；每次重定向都会重新校验 DNS，并把该跳连接固定到已经接受的地址。下载继续限制重定向次数与字节数，响应取消，通过签名识别 PNG、JPEG、WebP 与 GIF，并先经附件服务保存再返回图片块。实际路由的模型必须声明图片输入能力。
-
 移除独立工具后，早期会话中的 `view_image` 结果仍可读取。Harness 会直接重放持久化的 `tool/result` 消息和附件引用，不要求当前工具注册表仍包含历史名称。模型若再次发起新的 `view_image` 调用，会收到普通的未知工具结果，并可改用 `read_image` 重试。
 
 `imagegen` 调用实时设置中选定的 GPT Image 路由，与当前对话模型相互独立。允许值包括官方 Codex 默认的 `gpt-image-2`，以及已验证可用于订阅端点的 `gpt-image-2.5`、`gpt-image-2.5-sunburst` 和 `gpt-image-2.5-flare`；默认仍为 `gpt-image-2`。调用方仍须声明图片输入能力，因为工具结果包含供下一轮模型使用的图片块。纯生成不带参考图；编辑可以接收最多五个工作区路径，或最近一至五张会话图片附件。这两种选择器互斥。路径读取使用 `ctx.fs`，会话参考图使用附件存储。base64 data URL 只存在于私有的提供方请求中。
 
-隐藏的 Luna Reserve 描述符保留 Luna 的图片模态与请求投影，因此附件准入和 `read_image` 会继续依据实际准备的路由工作。自动回退不会改变已配置的生图路由，即使会话请求由 `gpt-reserve` 处理也是如此。
-
 原始 PNG 或 GIF 写入当前工作区。`output_path` 可指定目标，省略时插件生成带对应扩展名的唯一文件名。`imagegen` 工具视图通过所属 Session 读取完整附件引用。DSH 会为 GIF 生成静态附件预览。工具保留后端提供的请求 ID、生成 ID 和图片元数据。本地兼容写入层执行当前沙箱策略，工作区写入失败时附件仍然可用。
 
-实时设置会持久化图片模型和两个独立开关。`modifyReadImage` 为每个实时 agent 添加或撤销 scoped `read_image` 定义；关闭后立即恢复 Harness 原始定义及其 Schema。`shareImagegenWithOtherModels` 决定其他提供方的视觉模型能否执行 `imagegen`，Codex 视觉模型始终保留访问权。两个开关默认开启。
+实时设置会保存生图模型和 `shareImagegenWithOtherModels`。Codex 视觉模型可以执行 `imagegen`。共享开关默认开启，允许其他提供方的视觉模型也使用这个工具。
 
 ## 搜索与会话历史
 

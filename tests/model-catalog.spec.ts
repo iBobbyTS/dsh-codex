@@ -40,7 +40,6 @@ describe("Codex model catalog", () => {
       null, { ...model, slug: "hidden", visibility: "hide" },
       { ...model, slug: "invalid slash/" },
       { ...model, slug: "image-only", input_modalities: ["image"] },
-      { ...model, slug: "gpt-reserve" },
       { ...model, baseUrl: "https://untrusted.invalid", headers: { Authorization: "untrusted" },
         supported_reasoning_levels: [{ effort: "low" }, { effort: "max" }] },
       { ...model, max_output_tokens: 9_999 },
@@ -60,7 +59,7 @@ describe("Codex model catalog", () => {
     let windows: Record<string, number> = {};
     const adapter = createOpenAICodexAdapter(
       new OpenAICodexCredentialStore(), () => undefined,
-      () => ({ reasoningSummary: "auto", useWebSocketContextReuse: false, useNativeCompaction: false }),
+      () => ({ reasoningSummary: "auto", useNativeCompaction: false }),
       undefined, undefined, undefined, undefined, undefined, provider,
       { modelContextWindows: () => windows }
     );

@@ -15,12 +15,10 @@ afterEach(async () => {
 
 function fakeService(): OpenAICodexService {
   let imagePreferences = {
-    modifyReadImage: true,
     shareImagegenWithOtherModels: true,
     imageGenerationModel: "gpt-image-2" as const,
   };
   let responsePreferences = {
-    useWebSocketContextReuse: false,
     useNativeCompaction: false,
   };
   let contextWindowPreferences = {
@@ -30,7 +28,6 @@ function fakeService(): OpenAICodexService {
     proxyMode: "off" as const,
     proxyUrl: "",
   };
-  let modelFallbackPreferences = { automaticModelFallback: false };
   return {
     authStatus: vi.fn(async () => ({
       authenticated: true,
@@ -53,11 +50,6 @@ function fakeService(): OpenAICodexService {
       return { ...imagePreferences };
     }),
     responsePreferences: vi.fn(() => ({ ...responsePreferences })),
-    modelFallbackPreferences: vi.fn(() => ({ ...modelFallbackPreferences })),
-    updateModelFallbackPreferences: vi.fn(async (patch) => {
-      modelFallbackPreferences = { ...modelFallbackPreferences, ...patch };
-      return { ...modelFallbackPreferences };
-    }),
     contextWindowPreferences: vi.fn(() => ({ ...contextWindowPreferences })),
     updateContextWindowPreferences: vi.fn(async (patch) => {
       contextWindowPreferences = { ...contextWindowPreferences, ...patch };
@@ -160,10 +152,7 @@ describe("UI-neutral command with optional dsh-tui completion", () => {
     expect(
       commandTree.children(["codex", "set"]).map((item) => item.name)
     ).toEqual([
-      "backend-fallback",
-      "read-image",
       "imagegen-other-models",
-      "websocket-context",
       "native-compaction",
     ]);
     expect(
@@ -186,9 +175,8 @@ describe("UI-neutral command with optional dsh-tui completion", () => {
     const config = await definition.handler({ rawInput: " config" } as never);
     expect(config).toMatchObject({
       kind: "success",
-      text: expect.stringContaining("read-image: on"),
+      text: expect.stringContaining("imagegen-other-models: on"),
     });
-    expect(config.text).toContain("backend-fallback: off");
     expect(config.text).toContain("imagegen-model: gpt-image-2");
     expect(config.text).toContain(
       [
@@ -209,26 +197,14 @@ describe("UI-neutral command with optional dsh-tui completion", () => {
     expect(service.updateResponsePreferences).toHaveBeenCalledWith({
       useNativeCompaction: true,
     });
-    await expect(
-      definition.handler({ rawInput: " set backend-fallback on" } as never)
-    ).resolves.toMatchObject({
-      kind: "success",
-      text: expect.stringContaining("backend-fallback: on"),
-    });
-    expect(service.updateModelFallbackPreferences).toHaveBeenCalledWith({
-      automaticModelFallback: true,
-    });
     expect(ctx.get("openAICodexTui")).toEqual({});
     expect(settingsSection?.ns).toBe("llm-openai-codex");
     expect(settingsSection?.fields.map(field => field.path[0])).toEqual([
-      "modifyReadImage",
       "shareImagegenWithOtherModels",
       "imageGenerationModel",
       "contextWindow",
       "fastModeDefault",
-      "automaticModelFallback",
       "reasoningSummary",
-      "useWebSocketContextReuse",
       "useNativeCompaction",
       "proxyMode",
     ]);

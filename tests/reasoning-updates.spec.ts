@@ -13,6 +13,7 @@ import { createOpenAICodexAdapter } from '../src/adapter.ts'
 import type { OpenAICodexModel } from '../src/model-catalog.ts'
 import { installReasoningUpdates, OpenAICodexReasoningUpdates } from '../src/reasoning-updates.ts'
 import { OPENAI_CODEX_PROVIDER, OpenAICodexCredentialStore } from '../src/store.ts'
+import { rejectWebSocketUpgrade } from './codex-websocket-fixture.ts'
 
 const baseProvider = openaiCodexProvider()
 const baseModel = baseProvider.getModels().find(model => model.id === 'gpt-6-astra')
@@ -110,8 +111,8 @@ async function adapterFixture(fetch: typeof globalThis.fetch, nativeCompaction =
     expires: Date.now() + 60 * 60_000,
   }))
   const adapter = createOpenAICodexAdapter(credentials, () => undefined, () => ({
-    reasoningSummary: 'auto', useWebSocketContextReuse: false, useNativeCompaction: nativeCompaction,
-  }), undefined, undefined, undefined, fetch, undefined, provider)
+    reasoningSummary: 'auto', useNativeCompaction: nativeCompaction,
+  }), undefined, undefined, undefined, fetch, undefined, provider, { connectWebSocket: rejectWebSocketUpgrade(426) })
   const prepared = await adapter.prepareCall(OPENAI_CODEX_PROVIDER, model.id)
   return async (config: ModelSelection, messages: RequestMessage[], purpose?: 'compaction') => {
     const assembler = new BlockAssembler()

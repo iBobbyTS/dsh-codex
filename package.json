@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex",
-  "description": "ChatGPT OAuth, Codex models, search, read_image URL support, and configurable GPT Image generation for DeepSeek Harness",
+  "description": "ChatGPT OAuth, Codex models, search, and configurable GPT Image generation for DeepSeek Harness",
   "version": "0.3.2",
   "publishConfig": {
     "access": "public",

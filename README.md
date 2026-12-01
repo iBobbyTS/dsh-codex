@@ -13,11 +13,9 @@ Use a ChatGPT subscription in [DeepSeek Harness](https://github.com/deepseek-ai/
 - a live client-side context-window capacity override for dsh's token meter and compaction policy
 - streaming, tool calls, reasoning replay, prompt caching, and dsh compaction through the normal LLM service
 - an optional `web_run` tool using Codex standalone search
-- optional HTTP(S) URL input added to Harness's existing `read_image` tool
 - an `imagegen` tool with a selectable GPT Image backend, workspace or conversation reference images, and automatic workspace output
 - browser image input through dsh's existing paste and drop controls
 - a per-conversation Fast Mode switch and compact weekly quota indicator in the Web composer
-- optional backend-authorized model recovery, including hidden Luna Reserve routing
 - a three-scope HTTP(S) proxy control for Codex-only or process-wide routing
 
 ChatGPT subscription authentication and usage-based OpenAI API access are different products. This plugin uses the ChatGPT Codex backend only; it does not turn a subscription into a general-purpose OpenAI API credential.
@@ -53,13 +51,13 @@ For `dsh-tui`, install the bundle into the same profile:
 dsh plugin --profile dsh-tui add dsh-codex
 ```
 
-After restarting the TUI, `/model` lists the `openai-codex` catalog. With no explicit route or saved selection, the TUI adopts the bundle's `gpt-5.6-sol` default. Use `/codex status|login|logout|usage|config` for the account and live settings; `/codex set backend-fallback on|off` controls automatic model recovery, while the remaining switches are listed by `/codex set`. `/codex login` shows a browser URL, and `/codex login device` shows a device code for remote terminals. The TUI's `/settings` also exposes Codex's scalar controls through the same dsh settings namespace. Model visibility and the proxy URL remain editable in Web Settings. Both front doors share credentials and live preferences.
+After restarting the TUI, `/model` lists the `openai-codex` catalog. With no explicit route or saved selection, the TUI adopts the bundle's `gpt-5.6-sol` default. Use `/codex status|login|logout|usage|config` for the account and live settings, and `/codex set` to list available switches. `/codex login` shows a browser URL, and `/codex login device` shows a device code for remote terminals. The TUI's `/settings` also exposes Codex's scalar controls through the same dsh settings namespace. Model visibility and the proxy URL remain editable in Web Settings. Both front doors share credentials and live preferences.
 
 Codex, Claude Code, and other automation agents should follow [INSTALL.md](INSTALL.md). It is a complete, idempotent runbook and does not require reading this repository's source or design notes.
 
 The bundle selects `openai-codex` / `gpt-5.6-sol` for new agents. A model already saved in dsh settings still takes precedence; the model picker can select any other Codex model visible to the signed-in account.
 
-Automatic model fallback is off by default. DSH 0.2.2-rc.5 fixes the model for each prepared step, so leave automatic fallback off and use the model picker to switch after a limit is reached.
+If a model reaches its usage limit, use the model picker to switch models.
 
 ## Model catalog
 
@@ -94,7 +92,7 @@ This mirrors Codex CLI's `model_context_window` concept on the Harness side; no 
 Open **Settings → OpenAI Codex → Network proxy** to select one of three scopes:
 
 - **Follow dsh** leaves networking untouched. Codex inherits any process-wide proxy configured when dsh started.
-- **Codex only** applies the selected proxy to Codex model SSE requests, native compaction, standalone search, image generation, quota reads, and OAuth login and refresh started from Settings or TUI. Codex WebSocket requests share the scoped proxy. Standalone CLI login follows the process policy.
+- **Codex only** applies the selected proxy to Codex model requests over WebSocket and HTTP, native compaction, standalone search, image generation, quota reads, and OAuth login and refresh started from Settings or TUI. Standalone CLI login follows the process policy.
 - **All dsh** applies the proxy process-wide, including OAuth; requests from other plugins are affected too. Turning it off restores the policy that was active before this plugin overrode it.
 
 The URL accepts `http://` and `https://` proxies. Leave it blank to use `DSH_CODEX_PROXY`, then the standard `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables. The default mode is **Follow dsh**, so installing the plugin never silently changes the process dispatcher.
@@ -105,15 +103,13 @@ Image support uses dsh's durable attachment path:
 
 - paste an image into the Web composer with <kbd>Ctrl</kbd>+<kbd>V</kbd>, or drag and drop it;
 - on Windows, paste a clipboard image with <kbd>Ctrl</kbd>+<kbd>V</kbd> in the adapted dsh-tui, or enter `@relative/image.png`; clipboard images go straight to the attachment store, while path images use the active workspace filesystem;
-- ask the model to call `read_image` with either `file_path` for a workspace image or `url` for an HTTP(S) image;
+- ask the model to read a workspace image with Harness's built-in `read_image` tool;
 - PNG, JPEG, WebP, and GIF are accepted within the active dsh attachment limits;
 - only a model that explicitly advertises image input may receive an image.
 
 `imagegen` is available to any vision-capable conversation model. The current model writes an ordinary prompt and may select either `referenced_image_paths` or `num_last_images_to_include`; the plugin reads the bytes from `ctx.fs` or the attachment store and sends them to the configured GPT Image backend. The model never emits base64. Set `transparent_background: true` for transparency or `gif` for a looping animation. `gif` accepts `frame_count` from 2 to 16 and `frame_duration_ms` from 20 to 2,000. Results retain the available request ID, generation ID, and image metadata. The original is written to `output_path` or a unique `generated-<timestamp>-<id>.png` or `.gif` in the active workspace. Harness stores a static inline preview of generated GIFs. Local saving is included in this plugin, while `dsh-remote-ssh` supplies the remote AHP write path when that plugin owns the workspace.
 
-The Settings page selects `gpt-image-2` (the current Codex default), `gpt-image-2.5`, `gpt-image-2.5-sunburst`, or `gpt-image-2.5-flare`, and has separate **Enhance read_image** and **Image generation for other models** toggles. Both toggles default on. Turning off the first removes the plugin's agent-scoped override and restores Harness's original local-only `read_image` schema. Turning off the second keeps `imagegen` available to Codex vision models and rejects calls from other model providers at execution time.
-
-`read_image` stores validated bytes as a dsh attachment before returning the actual image block. Local paths are delegated unchanged to Harness, including its configured filesystem and sandbox behavior. The URL extension bounds redirects and bytes, rejects credentials embedded in URLs, rejects local/private/special network targets, and pins each validated public address across the corresponding HTTP hop.
+The Settings page selects `gpt-image-2` (the current Codex default), `gpt-image-2.5`, `gpt-image-2.5-sunburst`, or `gpt-image-2.5-flare`. **Image generation for other models** defaults on. Turning it off limits `imagegen` to Codex vision models.
 
 For an eligible Codex GPT conversation, the Web composer also exposes a session-local Fast Mode switch. For models that advertise Fast in the remote catalog, the switch sends `service_tier: "priority"` with the matching routing hint. A neighboring quota bar shows the weekly limit and reset time, and refreshes when Responses HTTP headers or WebSocket events deliver updated limits. The **Force 1.5× speed by default** setting is off by default. When enabled, requests for supported models use Fast Mode and consume quota faster.
 
@@ -147,12 +143,11 @@ Affected users should follow the **[historical Session repair guide](docs/sessio
 
 The Settings page offers **Reasoning summary** with Auto (default), Concise, Detailed, and None. Changes apply on the next model call in existing chats. Summary style is independent of reasoning effort.
 
-Two Codex-only switches are off by default:
+Codex model requests start on WebSocket with `store: false`. When the same connection can continue the previous response, the request sends `previous_response_id` and only the new input. A new connection or incompatible context sends the full input. If the WebSocket transport falls back to HTTP/SSE, that session continues on HTTP/SSE.
 
-- **WebSocket context reuse** keeps `store: false` and can prewarm a Codex connection with `generate: false` before the first inference. While the same session keeps a reusable connection and the next request is an exact extension, it sends `previous_response_id` with only the new input. History edits, compaction, Fork, connection loss, and process restarts fall back to a full request. With the switch off, ordinary turns use SSE and always send the full Harness context.
-- **Native Responses compaction** follows Codex's current V2 flow: it sends the existing history plus a `compaction_trigger` item through `codex/responses`, retains recent client messages with the returned encrypted compaction item inside the Harness checkpoint, and restores those native items on later requests. Existing checkpoints remain readable after the switch is disabled. If V2 compaction is unavailable or fails, the same call falls back to the existing Harness model summary.
+**Native Responses compaction** is off by default, so `dsh-compaction-basic` uses a text summary. Enabling it follows the Codex V2 flow. It sends the existing history plus a `compaction_trigger` item through `codex/responses`, retains recent client messages with the returned encrypted compaction item inside the Harness checkpoint, and restores those native items on later requests. Existing checkpoints remain readable after the switch is disabled. If V2 compaction is unavailable or fails, the same call falls back to the existing Harness model summary.
 
-The switches are independent. The default uses SSE and the text-summary path from `dsh-compaction-basic`. Responses requests ask for sequential delivery when requesting reasoning summaries and reuse the routing token within a turn when the backend supplies one. Models that advertise Responses Lite use its request format.
+Responses requests ask for sequential delivery when requesting reasoning summaries and reuse the routing token within a turn when the backend supplies one. Models that advertise Responses Lite use its request format.
 
 In a running conversation, the Harness model picker applies changes to the next model step. On supported Codex models, effort changes are recorded as `configuration_update` input items while the request retains the original effort for cache reuse. A generation already in progress completes at its existing effort.
 

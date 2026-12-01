@@ -23,7 +23,6 @@ import {
   openAICodexModelCatalog,
 } from "./adapter.ts";
 import { registerOpenAICodexAuthRoutes } from "./auth-routes.ts";
-import { installReadImageEnhancement } from "./read-image-enhancement.ts";
 import { imagegenTool } from "./imagegen.ts";
 import { DEFAULT_SEARCH_PREFERENCES, ImageToolPolicy } from "./tool-policy.ts";
 import { FastModeRegistry } from "./fast-mode.ts";
@@ -34,13 +33,11 @@ import { getOpenAICodexModelCapabilities } from "./model-catalog.ts";
 import { installReasoningUpdates } from "./reasoning-updates.ts";
 import { DEFAULT_REASONING_SUMMARY, REASONING_SUMMARIES } from "./reasoning-summary.ts";
 import type { ReasoningSummary } from "./reasoning-summary.ts";
-import { installOpenAICodexModelFallback } from "./model-fallback.ts";
 import { assertNoOpenAICodexProviderConflict } from "./doctor.ts";
 import {
   installOpenAICodexSearchEvent,
 } from "./search-event.ts";
 
-export { READ_IMAGE_TOOL_NAME } from "./read-image-enhancement.ts";
 export {
   IMAGEGEN_TOOL_NAME,
   OPENAI_CODEX_IMAGE_EDITS_URL,
@@ -52,7 +49,6 @@ export {
   DEFAULT_CONTEXT_WINDOW_PREFERENCES,
   DEFAULT_FAST_MODE_PREFERENCES,
   DEFAULT_IMAGE_TOOL_PREFERENCES,
-  DEFAULT_MODEL_FALLBACK_PREFERENCES,
   DEFAULT_RESPONSE_API_PREFERENCES,
   DEFAULT_SEARCH_PREFERENCES,
   ImageToolPolicy,
@@ -60,7 +56,6 @@ export {
 export type {
   ContextWindowPreferences,
   FastModePreferences,
-  ModelFallbackPreferences,
   ImageToolPreferences,
   ResponseApiPreferences,
   SearchPreferences,
@@ -79,7 +74,6 @@ export type {
   OpenAICodexIndividualLimit,
   OpenAICodexRateLimit,
   OpenAICodexRateLimitWindow,
-  OpenAICodexRateLimitUpsell,
   OpenAICodexUsage,
 } from "./usage.ts";
 export {
@@ -137,12 +131,6 @@ export {
   OPENAI_CODEX_FAST_MODE_MAX_SESSION_ID_LENGTH,
 } from "./fast-mode.ts";
 export { OPENAI_CODEX_FAST_MODE_PATH } from "./fast-mode-paths.ts";
-export {
-  installOpenAICodexModelFallback,
-  openAICodexFallbackCandidates,
-  resolveOpenAICodexFallback,
-} from "./model-fallback.ts";
-export { OPENAI_CODEX_LUNA_RESERVE_MODEL } from "./adapter.ts";
 
 export {
   loginOpenAICodex,
@@ -201,22 +189,16 @@ export interface Config {
   searchContextSize?: OpenAICodexSearchContextSize;
   /** Maximum generated tokens returned by the standalone search endpoint. */
   searchMaxOutputTokens?: number;
-  /** Extend Harness read_image with HTTP(S) URL input. */
-  modifyReadImage?: boolean;
   /** Allow non-Codex vision models to call imagegen. */
   shareImagegenWithOtherModels?: boolean;
   /** GPT Image backend used by imagegen. */
   imageGenerationModel?: OpenAICodexImageModel;
   /** Summary style for new Codex model requests. */
   reasoningSummary?: ReasoningSummary;
-  /** Reuse matching Codex context through the session's WebSocket connection. */
-  useWebSocketContextReuse?: boolean;
   /** Use Codex V2 Responses compaction for Harness compaction calls. */
   useNativeCompaction?: boolean;
   /** Force the priority service tier on every Codex session. */
   fastModeDefault?: boolean;
-  /** Follow only model recovery explicitly authorized by the account backend. */
-  automaticModelFallback?: boolean;
   /** How this plugin applies its proxy URL. */
   proxyMode?: OpenAICodexProxyMode;
   /** HTTP(S) proxy URL; empty uses the launch environment. */
@@ -250,7 +232,6 @@ export const Config = z.object({
     .step(1)
     .min(1)
     .default(DEFAULT_OPENAI_CODEX_SEARCH_MAX_OUTPUT_TOKENS),
-  modifyReadImage: z.boolean().default(true).volatile(),
   shareImagegenWithOtherModels: z.boolean().default(true).volatile(),
   imageGenerationModel: z
     .union(OPENAI_CODEX_IMAGE_MODELS.map((model) => model.id) as [
@@ -260,10 +241,8 @@ export const Config = z.object({
     .default(DEFAULT_OPENAI_CODEX_IMAGE_MODEL)
     .volatile(),
   reasoningSummary: z.union(REASONING_SUMMARIES).default(DEFAULT_REASONING_SUMMARY).volatile(),
-  useWebSocketContextReuse: z.boolean().default(false).volatile(),
   useNativeCompaction: z.boolean().default(false).volatile(),
   fastModeDefault: z.boolean().default(false).volatile(),
-  automaticModelFallback: z.boolean().default(false).volatile(),
   proxyMode: z
     .union(["off", "scoped", "global"] as const)
     .default(DEFAULT_PROXY_PREFERENCES.proxyMode)
@@ -300,22 +279,19 @@ export function apply(ctx: Context, config: Config): void {
   const searchReadiness = new WebRunReadiness(credentials, (input, init) => service.proxy.fetch(input, init));
   let registration: AdapterRegistrationHandle | undefined;
   const announceCatalog = (): void => { registration?.replace([OPENAI_CODEX_PROVIDER]); };
-  const refreshCatalog = async (): Promise<void> => {
-    if (await modelProvider.refreshCatalog()) announceCatalog();
+  const refreshCatalog = async (etag?: string): Promise<void> => {
+    if (await modelProvider.refreshCatalog(etag)) announceCatalog();
   };
   const livePreferences = () => ({
     models: liveValue(config.models, undefined),
     contextWindow: liveValue(config.contextWindow, null),
     modelContextWindows: liveValue(config.modelContextWindows, undefined),
-    modifyReadImage: liveValue(config.modifyReadImage, true),
     useCodexSearch: liveValue(config.useCodexSearch, DEFAULT_SEARCH_PREFERENCES.useCodexSearch),
     shareImagegenWithOtherModels: liveValue(config.shareImagegenWithOtherModels, true),
     imageGenerationModel: liveValue(config.imageGenerationModel, DEFAULT_OPENAI_CODEX_IMAGE_MODEL),
     reasoningSummary: liveValue(config.reasoningSummary, DEFAULT_REASONING_SUMMARY),
-    useWebSocketContextReuse: liveValue(config.useWebSocketContextReuse, false),
     useNativeCompaction: liveValue(config.useNativeCompaction, false),
     fastModeDefault: liveValue(config.fastModeDefault, false),
-    automaticModelFallback: liveValue(config.automaticModelFallback, false),
     proxyMode: liveValue(config.proxyMode, DEFAULT_PROXY_PREFERENCES.proxyMode),
     proxyUrl: liveValue(config.proxyUrl, DEFAULT_PROXY_PREFERENCES.proxyUrl),
   });
@@ -354,15 +330,16 @@ export function apply(ctx: Context, config: Config): void {
     service.refreshSettings(livePreferences());
     announceCatalog();
   });
-  const turns = new Map<string, string>();
-  ctx.on('agent/pre-step', ({ agent, turn, modelSelection }, next) => {
-    if (modelSelection.provider === OPENAI_CODEX_PROVIDER) turns.set(String(agent.session.id), String(turn));
+  const turns = new Map<string, { turn: string; step: string }>();
+  ctx.on('agent/pre-step', ({ agent, turn, step, modelSelection }, next) => {
+    if (modelSelection.provider === OPENAI_CODEX_PROVIDER) {
+      turns.set(String(agent.session.id), { turn: String(turn), step: `${turn}:${step}` });
+    }
     return next();
   });
   ctx.on('agent/status', ({ agent, status }) => {
     if (status === 'idle') turns.delete(String(agent.session.id));
   });
-  ctx.on('agent/disposed', ({ agent }) => { turns.delete(String(agent.session.id)); });
   installReasoningUpdates(ctx, name => {
     const model = modelProvider.getModels().find(entry => entry.id === name);
     return getOpenAICodexModelCapabilities(model).supportsReasoningEffortUpdates ? model : undefined;
@@ -380,22 +357,44 @@ export function apply(ctx: Context, config: Config): void {
     {
       refreshCatalog,
       modelContextWindows: () => imageTools.modelContextWindows(),
-      getTurnId: sessionId => turns.get(sessionId),
+      getTurnId: sessionId => turns.get(sessionId)?.turn,
+      getRetryScope: sessionId => turns.get(sessionId)?.step,
       getWebSocketDispatcher: service.proxy.webSocketDispatcher,
       onResponseHeaders: (headers, accountId) => { void service.observeResponseHeaders(headers, accountId); },
       onWebSocketEvent: (event, accountId) => { void service.observeWebSocketEvent(event, accountId); },
+      onModelsEtag: (etag, accountId) => {
+        void credentials.read(OPENAI_CODEX_PROVIDER).then(credential => {
+          if (credential?.type === 'oauth' && credential.accountId === accountId) return refreshCatalog(etag);
+        }).catch(() => undefined);
+      },
     },
   );
+  ctx.on('agent/created', ({ agent, signal }) => {
+    const model = agent.model.current();
+    if (model?.provider === OPENAI_CODEX_PROVIDER) {
+      adapter.startResponseSession(String(agent.session.id), model.model, signal);
+    }
+    return undefined;
+  });
+  ctx.on('agent/disposed', ({ agent }) => {
+    const sessionId = String(agent.session.id);
+    turns.delete(sessionId);
+    adapter.endResponseSession(sessionId);
+  });
+  ctx.on('agent/request-error', ({ agent, provider, turn, step, signal, failure }, next) => {
+    if (!signal.aborted && provider === OPENAI_CODEX_PROVIDER &&
+        failure.message.includes('Codex WebSocket connection failed:') &&
+        adapter.takeResponseRetry(String(agent.session.id), `${turn}:${step}`)) {
+      return Promise.resolve({ kind: 'retry' as const });
+    }
+    return next();
+  }, { prepend: true });
   registration = ctx.llm.registerAdapter([OPENAI_CODEX_PROVIDER], adapter);
   ctx.effect(() => () => {
     registration = undefined;
     modelProvider.invalidateCatalog();
     adapter.closeResponses();
   }, 'dsh-openai-codex: Responses runtime');
-  ctx.effect(
-    () => installOpenAICodexModelFallback(ctx, service),
-    "dsh-openai-codex: backend model fallback"
-  );
   ctx.inject(["tools", "agents"], (toolCtx) => {
     installWebRunPolicy(toolCtx, {
       enabled: () => service.searchPreferences().useCodexSearch,
@@ -432,8 +431,5 @@ export function apply(ctx: Context, config: Config): void {
     toolCtx.tools.register(
       imagegenTool(toolCtx, credentials, imageTools, service.proxy.fetch)
     );
-  });
-  ctx.inject(["tools", "fs", "attachments", "agents"], (toolCtx) => {
-    installReadImageEnhancement(toolCtx, imageTools);
   });
 }

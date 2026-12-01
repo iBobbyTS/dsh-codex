@@ -14,7 +14,6 @@ import {
   OPENAI_CODEX_CONTEXT_WINDOW_SETTINGS_PATH,
   OPENAI_CODEX_IMAGE_TOOL_SETTINGS_PATH,
   OPENAI_CODEX_MODEL_CATALOG_SETTINGS_PATH,
-  OPENAI_CODEX_MODEL_FALLBACK_SETTINGS_PATH,
   OPENAI_CODEX_PROXY_SETTINGS_PATH,
   OPENAI_CODEX_RESPONSE_API_SETTINGS_PATH,
   OPENAI_CODEX_SEARCH_SETTINGS_PATH,
@@ -153,7 +152,7 @@ afterEach(async () => {
 })
 
 describe('OpenAI Codex Web OAuth boundary', () => {
-  it('validates reasoning summary patches independently of the Responses toggles', async () => {
+  it('validates reasoning summary patches and rejects the removed transport setting', async () => {
     let settings = DEFAULT_RESPONSE_API_PREFERENCES
     const updateResponseApi = vi.fn(async (patch: Partial<ResponseApiPreferences>) => {
       settings = { ...settings, ...patch }
@@ -178,6 +177,10 @@ describe('OpenAI Codex Web OAuth boundary', () => {
     const invalid = response()
     await route.handler(request({ method: 'POST', body: JSON.stringify({ reasoningSummary: true }) }), invalid)
     expect(invalid.observed.status).toBe(400)
+
+    const removed = response()
+    await route.handler(request({ method: 'POST', body: JSON.stringify({ useWebSocketContextReuse: false }) }), removed)
+    expect(removed.observed.status).toBe(400)
     expect(updateResponseApi).toHaveBeenCalledOnce()
   })
 
@@ -337,44 +340,8 @@ describe('OpenAI Codex Web OAuth boundary', () => {
     expect(invalidCapacity.observed.status).toBe(400)
   })
 
-  it('serves and validates the automatic model fallback toggle', async () => {
-    let automaticModelFallback = false
-    const preferences = {
-      modelFallbackSnapshot: vi.fn(() => ({ automaticModelFallback })),
-      updateModelFallback: vi.fn(async (patch: { automaticModelFallback?: boolean }) => {
-        if (patch.automaticModelFallback !== undefined) {
-          automaticModelFallback = patch.automaticModelFallback
-        }
-        return { automaticModelFallback }
-      }),
-    } as unknown as ImageToolPolicy
-    const route = captureRoutes(emptyTrustedOrigins, preferences)
-      .find(candidate => candidate.path === OPENAI_CODEX_MODEL_FALLBACK_SETTINGS_PATH)
-    if (route === undefined) throw new Error('model fallback settings route was not registered')
-
-    const getResponse = response()
-    await route.handler(request({}), getResponse)
-    expect(JSON.parse(getResponse.observed.body ?? 'null')).toEqual({ automaticModelFallback: false })
-
-    const postResponse = response()
-    await route.handler(request({
-      method: 'POST',
-      body: JSON.stringify({ automaticModelFallback: true }),
-    }), postResponse)
-    expect(postResponse.observed.status).toBe(200)
-    expect(automaticModelFallback).toBe(true)
-
-    const invalidResponse = response()
-    await route.handler(request({
-      method: 'POST',
-      body: JSON.stringify({ automaticModelFallback: 'yes' }),
-    }), invalidResponse)
-    expect(invalidResponse.observed.status).toBe(400)
-  })
-
   it('serves and validates the image generation model', async () => {
     let current: ImageToolPreferences = {
-      modifyReadImage: true,
       shareImagegenWithOtherModels: true,
       imageGenerationModel: 'gpt-image-2',
     }

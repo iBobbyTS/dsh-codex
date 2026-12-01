@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AssistantMessageEventStream, TranscriptContext as PiContext, Model, Provider, SimpleStreamOptions } from '@earendil-works/pi-ai'
-import { OPENAI_CODEX_LUNA_RESERVE_MODEL, withOpenAICodexFastMode } from '../src/adapter.ts'
+import { withOpenAICodexFastMode } from '../src/adapter.ts'
 import {
   FastModeRegistry,
   OPENAI_CODEX_FAST_MODE_MAX_SESSION_ID_LENGTH,
@@ -107,19 +107,6 @@ describe('OpenAI Codex Fast Mode adapter boundary', () => {
     const wrapped = withOpenAICodexFastMode(fixture.provider, registry)
     wrapped.streamSimple(model('other-provider'), {} as PiContext, { sessionId: 'session-a' })
     expect(fixture.streamSimple).toHaveBeenCalledWith(expect.anything(), expect.anything(), { sessionId: 'session-a' })
-  })
-
-  it('does not spend the priority tier on Luna Reserve recovery requests', async () => {
-    const fixture = providerFixture()
-    const registry = new FastModeRegistry()
-    registry.set('session-a', true)
-    const wrapped = withOpenAICodexFastMode(fixture.provider, registry, () => true)
-    const options: SimpleStreamOptions = { sessionId: 'session-a' }
-    const reserve = model('openai-codex', OPENAI_CODEX_LUNA_RESERVE_MODEL)
-    wrapped.streamSimple(reserve, {} as PiContext, options)
-    const reserveOptions = fixture.streamSimple.mock.lastCall?.[2] as SimpleStreamOptions | undefined
-    expect(await reserveOptions?.onPayload?.({ model: reserve.id, input: [], service_tier: 'priority' }, reserve))
-      .toEqual({ model: reserve.id, input: [] })
   })
 
   it('omits priority when it is missing from the selected model catalog entry', async () => {

@@ -67,7 +67,6 @@ export function openAICodexTuiSettingsSection(
       { id: "network", title: "Network", descriptions: { en: "Network", zh: "网络" } },
     ],
     fields: [
-      field("modifyReadImage", "boolean", "Allow read_image URLs", "增强 read_image URL", "models"),
       field("shareImagegenWithOtherModels", "boolean", "Share imagegen with other models", "允许其他模型使用生图", "models"),
       field("imageGenerationModel", "select", "Image generation model", "生图模型", "models",
         OPENAI_CODEX_IMAGE_MODELS.map(model => ({ value: model.id, label: model.name }))),
@@ -86,10 +85,8 @@ export function openAICodexTuiSettingsSection(
         },
       },
       field("fastModeDefault", "boolean", "Fast Mode by default", "默认启用快速模式", "responses"),
-      field("automaticModelFallback", "boolean", "Authorized model fallback", "后端授权的模型回退", "responses"),
       field("reasoningSummary", "select", "Reasoning summary", "推理摘要", "responses",
         REASONING_SUMMARIES.map(value => ({ value, label: value[0]!.toUpperCase() + value.slice(1) }))),
-      field("useWebSocketContextReuse", "boolean", "Reuse WebSocket context", "复用 WebSocket 上下文", "responses"),
       field("useNativeCompaction", "boolean", "Native Codex compaction", "Codex 原生压缩", "responses"),
       {
         ...field("proxyMode", "select", "Proxy scope", "代理范围", "network", [

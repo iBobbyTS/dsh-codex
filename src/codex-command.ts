@@ -18,7 +18,7 @@ export const CODEX_HELP = [
   "  /codex logout",
   "  /codex usage",
   "  /codex config",
-  "  /codex set <backend-fallback|read-image|imagegen-other-models|websocket-context|native-compaction> <on|off>",
+  "  /codex set <imagegen-other-models|native-compaction> <on|off>",
 ].join("\n");
 
 function node(name: string, en: string, zh: string): CodexCommandNode {
@@ -35,10 +35,7 @@ const ACTIONS: readonly CodexCommandNode[] = [
 ];
 
 const SETTINGS: readonly CodexCommandNode[] = [
-  node("backend-fallback", "Follow model recovery authorized by OpenAI", "使用 OpenAI 后端授权的模型回退"),
-  node("read-image", "Enhance read_image with HTTP(S) input", "为 read_image 增加 HTTP(S) 图片输入"),
   node("imagegen-other-models", "Allow other vision models to call imagegen", "允许其他视觉模型调用 imagegen"),
-  node("websocket-context", "Reuse Codex WebSocket response context", "复用 Codex WebSocket 响应上下文"),
   node("native-compaction", "Use Codex V2 Responses compaction", "使用 Codex V2 Responses 压缩"),
 ];
 
@@ -95,7 +92,6 @@ export function formatCodexConfig(service: OpenAICodexService): string {
   const contextWindow = service.contextWindowPreferences();
   const catalog = service.modelCatalogSettings();
   const proxy = service.proxyPreferences();
-  const fallback = service.modelFallbackPreferences();
   const enabledModels = new Set(catalog.models);
   const models = catalog.availableModels.flatMap(model => [
     "", `model: ${model.name}`, `  id: ${model.id}`,
@@ -103,11 +99,8 @@ export function formatCodexConfig(service: OpenAICodexService): string {
     `  enabled: ${enabledModels.has(model.id) ? "on" : "off"}`,
   ]);
   return [
-    `backend-fallback: ${fallback.automaticModelFallback ? "on" : "off"}`,
-    `read-image: ${image.modifyReadImage ? "on" : "off"}`,
     `imagegen-other-models: ${image.shareImagegenWithOtherModels ? "on" : "off"}`,
     `imagegen-model: ${image.imageGenerationModel}`,
-    `websocket-context: ${responses.useWebSocketContextReuse ? "on" : "off"}`,
     `native-compaction: ${responses.useNativeCompaction ? "on" : "off"}`,
     `context-window: ${contextWindow.contextWindow === null ? "provider-default" : `${contextWindow.contextWindow} tokens`}`,
     `proxy-mode: ${proxy.proxyMode}`,
@@ -122,17 +115,8 @@ export async function updateCodexBooleanSetting(
   enabled: boolean
 ): Promise<void> {
   switch (key) {
-    case "backend-fallback":
-      await service.updateModelFallbackPreferences({ automaticModelFallback: enabled });
-      return;
-    case "read-image":
-      await service.updateImagePreferences({ modifyReadImage: enabled });
-      return;
     case "imagegen-other-models":
       await service.updateImagePreferences({ shareImagegenWithOtherModels: enabled });
-      return;
-    case "websocket-context":
-      await service.updateResponsePreferences({ useWebSocketContextReuse: enabled });
       return;
     case "native-compaction":
       await service.updateResponsePreferences({ useNativeCompaction: enabled });

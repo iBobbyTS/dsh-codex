@@ -51,13 +51,6 @@ export const en = {
     "With a valid Codex sign-in, web_run replaces web_search and web_fetch starting with the next model call. A failed search restores web_fetch for that turn.",
   searchSettingsLoadFailed: "Could not load search settings.",
   searchSettingsSaveFailed: "Could not save search settings.",
-  modelFallback: "Automatic model fallback",
-  modelFallbackIntro:
-    "Keep a conversation moving when OpenAI authorizes another model for this account.",
-  automaticModelFallback: "Use backend-authorized fallback",
-  automaticModelFallbackHint:
-    "Off by default. The actual fallback is prepared and recorded by dsh; image input stays enabled only on a compatible replacement, and imagegen continues to use gpt-image-2. Without a compatible fallback, the original quota error is preserved.",
-  modelFallbackSettingsFailed: "Model fallback settings could not be saved.",
   requestFailed: "The OpenAI Codex account request failed.",
   remoteOriginTitle: "Browser origin is not trusted",
   remoteOriginDescription:
@@ -76,7 +69,7 @@ export const en = {
   proxyModeOffHint:
     "The plugin does not override networking. Codex still follows any process-wide proxy configured when dsh started.",
   proxyModeScopedHint:
-    "Codex HTTP requests and sign-in from this page use this proxy. WebSocket and standalone CLI login follow dsh networking.",
+    "Codex WebSocket and HTTP requests and sign-in from this page use this proxy. Standalone CLI login follows dsh networking.",
   proxyModeGlobalHint:
     "Applies this proxy to the whole dsh process, including OAuth. Requests from other plugins are affected too.",
   proxyUrl: "Proxy URL",
@@ -105,13 +98,10 @@ export const en = {
   contextWindowSettingsFailed: "Context-window settings could not be saved.",
   imageTools: "Image tools",
   imageToolsIntro:
-    "Extend Harness image reading and choose whether other vision models can use image generation.",
+    "Configure image generation and share it with other vision models.",
   imageGenerationModel: "Image generation model",
   imageGenerationModelHint:
     "Choose the Codex image backend used for new generations and edits. GPT Image 2 remains the official Codex default; the three GPT Image 2.5 routes are available when you opt in.",
-  modifyReadImage: "Enhance read_image",
-  modifyReadImageHint:
-    "Adds HTTP(S) URL input to Harness read_image. Local paths keep using its existing filesystem implementation.",
   shareImagegen: "Image generation for other models",
   shareImagegenHint:
     "Lets non-Codex vision models generate or edit images with your ChatGPT Codex login.",
@@ -125,9 +115,6 @@ export const en = {
   "reasoningSummary.concise": "Concise",
   "reasoningSummary.detailed": "Detailed",
   "reasoningSummary.none": "None",
-  webSocketContextReuse: "WebSocket context reuse",
-  webSocketContextReuseHint:
-    "Keeps store disabled and reuses matching context with previous_response_id on the same Codex WebSocket connection.",
   nativeCompaction: "Native Responses compaction",
   nativeCompactionHint:
     "Uses Codex V2 compaction through /responses with a compaction_trigger item, then carries the encrypted compaction item into later requests. Falls back to Harness compaction when V2 is unavailable.",
@@ -200,13 +187,6 @@ export const zh: { [Key in OpenAICodexSettingsKey]: string } = {
     "Codex 登录有效时，从下一次模型调用起用 web_run 替换 web_search 和 web_fetch。搜索请求失败后，本轮恢复 web_fetch。",
   searchSettingsLoadFailed: "无法加载搜索设置。",
   searchSettingsSaveFailed: "无法保存搜索设置。",
-  modelFallback: "自动模型回退",
-  modelFallbackIntro:
-    "当 OpenAI 明确为当前账号授权其他模型时，让会话自动继续。",
-  automaticModelFallback: "使用后端授权的回退模型",
-  automaticModelFallbackHint:
-    "默认关闭。dsh 会准备并记录实际使用的回退模型；只有兼容替代模型才会继续接收图片，imagegen 仍使用 gpt-image-2。没有兼容回退时保留原始额度错误。",
-  modelFallbackSettingsFailed: "无法保存模型回退设置。",
   requestFailed: "OpenAI Codex 账户请求失败。",
   remoteOriginTitle: "浏览器来源尚未受信任",
   remoteOriginDescription:
@@ -224,7 +204,7 @@ export const zh: { [Key in OpenAICodexSettingsKey]: string } = {
   proxyModeOffHint:
     "插件不覆盖网络设置；如果 dsh 启动时已配置进程级代理，Codex 仍会遵循该策略。",
   proxyModeScopedHint:
-    "Codex HTTP 请求与此页面发起的登录使用此代理；WebSocket 和独立 CLI 登录仍遵循 dsh 的网络策略。",
+    "Codex WebSocket、HTTP 请求与此页面发起的登录使用此代理。独立 CLI 登录遵循 dsh 的网络策略。",
   proxyModeGlobalHint:
     "把此代理应用到整个 dsh 进程，并覆盖 OAuth；其他插件的请求也会受到影响。",
   proxyUrl: "代理 URL",
@@ -252,13 +232,10 @@ export const zh: { [Key in OpenAICodexSettingsKey]: string } = {
   contextWindowSettingsFailed: "无法保存上下文窗口设置。",
   imageTools: "图片工具",
   imageToolsIntro:
-    "扩展 Harness 的图片读取能力，并选择其他视觉模型能否使用生图。",
+    "配置生图功能，并选择是否向其他视觉模型开放。",
   imageGenerationModel: "图片生成模型",
   imageGenerationModelHint:
     "选择新生成和编辑所使用的 Codex 图片后端。GPT Image 2 仍是官方 Codex 默认值；可按需选择三个 GPT Image 2.5 路由。",
-  modifyReadImage: "增强 read_image",
-  modifyReadImageHint:
-    "为 Harness 自带的 read_image 增加 HTTP(S) URL 输入；本地路径继续使用原有文件系统实现。",
   shareImagegen: "允许其他模型使用生图",
   shareImagegenHint:
     "允许非 Codex 视觉模型通过你的 ChatGPT Codex 登录生成或编辑图片。",
@@ -272,9 +249,6 @@ export const zh: { [Key in OpenAICodexSettingsKey]: string } = {
   "reasoningSummary.concise": "简短",
   "reasoningSummary.detailed": "详细",
   "reasoningSummary.none": "关闭",
-  webSocketContextReuse: "WebSocket 上下文复用",
-  webSocketContextReuseHint:
-    "保持 store 关闭；同一 Codex WebSocket 连接内上下文严格衔接时，通过 previous_response_id 发送增量。",
   nativeCompaction: "原生 Responses 压缩",
   nativeCompactionHint:
     "通过 /responses 发送 compaction_trigger，调用 Codex V2 压缩，并把返回的加密 compaction item 带入后续请求；V2 不可用时自动回退到 Harness 压缩。",

@@ -17,6 +17,19 @@ import LlmRuntime from '@deepseek-ai/dsh-llm'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as OpenAICodex from '../src/index.ts'
 import { remoteModelReply } from './remote-model-fixture.ts'
+import { rejectWebSocketUpgrade } from './codex-websocket-fixture.ts'
+
+vi.mock('../src/responses-websocket.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/responses-websocket.ts')>()
+  return {
+    ...actual,
+    CodexResponsesWebSocket: class extends actual.CodexResponsesWebSocket {
+      constructor(...args: ConstructorParameters<typeof actual.CodexResponsesWebSocket>) {
+        super(args[0] ?? rejectWebSocketUpgrade(426), args[1])
+      }
+    },
+  }
+})
 
 let context: Context | undefined
 let root: string | undefined

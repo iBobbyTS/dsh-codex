@@ -38,7 +38,6 @@ import type {
   ImageToolPolicy,
   ImageToolPreferences,
   ModelCatalogPreferences,
-  ModelFallbackPreferences,
   ResponseApiPreferences,
   SearchPreferences,
 } from "./tool-policy.ts";
@@ -70,9 +69,6 @@ export const OPENAI_CODEX_CONTEXT_WINDOW_SETTINGS_PATH =
 /** Plugin-owned Fast Mode default endpoint consumed by its browser half. */
 export const OPENAI_CODEX_FAST_MODE_SETTINGS_PATH =
   "/plugins/dsh-openai-codex/fast-mode-default";
-/** Plugin-owned backend model fallback endpoint consumed by its browser half. */
-export const OPENAI_CODEX_MODEL_FALLBACK_SETTINGS_PATH =
-  "/plugins/dsh-openai-codex/model-fallback";
 /** Plugin-owned proxy preference endpoint consumed by its browser half. */
 export const OPENAI_CODEX_PROXY_SETTINGS_PATH =
   "/plugins/dsh-openai-codex/proxy";
@@ -659,7 +655,6 @@ function imagePreferencePatch(
   value: Record<string, unknown>
 ): Partial<ImageToolPreferences> {
   const allowed = new Set<keyof ImageToolPreferences>([
-    "modifyReadImage",
     "shareImagegenWithOtherModels",
     "imageGenerationModel",
   ]);
@@ -671,14 +666,11 @@ function imagePreferencePatch(
     throw new TypeError("request contains an unknown image-tool setting");
   }
   const patch: Partial<ImageToolPreferences> = {};
-  for (const key of [
-    "modifyReadImage",
-    "shareImagegenWithOtherModels",
-  ] as const) {
-    if (value[key] === undefined) continue;
-    if (typeof value[key] !== "boolean")
-      throw new TypeError(`${key} must be a boolean`);
-    patch[key] = value[key];
+  const shareImagegen = value["shareImagegenWithOtherModels"];
+  if (shareImagegen !== undefined) {
+    if (typeof shareImagegen !== "boolean")
+      throw new TypeError("shareImagegenWithOtherModels must be a boolean");
+    patch.shareImagegenWithOtherModels = shareImagegen;
   }
 
   if (value["imageGenerationModel"] !== undefined) {
@@ -695,7 +687,6 @@ function responseApiPatch(
 ): Partial<ResponseApiPreferences> {
   const allowed = new Set<keyof ResponseApiPreferences>([
     "reasoningSummary",
-    "useWebSocketContextReuse",
     "useNativeCompaction",
   ]);
   if (
@@ -706,11 +697,11 @@ function responseApiPatch(
     throw new TypeError("request contains an unknown Responses API setting");
   }
   const patch: Partial<ResponseApiPreferences> = {};
-  for (const key of ["useWebSocketContextReuse", "useNativeCompaction"] as const) {
-    if (value[key] === undefined) continue;
-    if (typeof value[key] !== "boolean")
-      throw new TypeError(`${key} must be a boolean`);
-    patch[key] = value[key];
+  const useNativeCompaction = value["useNativeCompaction"];
+  if (useNativeCompaction !== undefined) {
+    if (typeof useNativeCompaction !== "boolean")
+      throw new TypeError("useNativeCompaction must be a boolean");
+    patch.useNativeCompaction = useNativeCompaction;
   }
   if (value["reasoningSummary"] !== undefined) {
     if (!isReasoningSummary(value["reasoningSummary"])) {
@@ -802,21 +793,6 @@ function fastModeSettingsPatch(
   return patch;
 }
 
-function modelFallbackSettingsPatch(
-  value: Record<string, unknown>
-): Partial<ModelFallbackPreferences> {
-  if (
-    Object.keys(value).some((key) => key !== "automaticModelFallback")
-  ) {
-    throw new TypeError("request contains an unknown model fallback setting");
-  }
-  const automaticModelFallback = value["automaticModelFallback"];
-  if (typeof automaticModelFallback !== "boolean") {
-    throw new TypeError("automaticModelFallback must be a boolean");
-  }
-  return { automaticModelFallback };
-}
-
 function searchSettingsPatch(value: Record<string, unknown>): SearchPreferences {
   const useCodexSearch = value["useCodexSearch"];
   if (Object.keys(value).length !== 1 || typeof useCodexSearch !== "boolean") {
@@ -866,7 +842,7 @@ interface ProxySettingsController {
   updateProxyPreferences(
     patch: Partial<ProxyPreferences>
   ): Promise<ProxyPreferences>;
-  usage?(forceRefresh?: boolean): Promise<OpenAICodexUsage>;
+  usage?(): Promise<OpenAICodexUsage>;
   accountChanged?(): void;
   watchUsage?(listener: () => void): () => void;
 }
@@ -1193,28 +1169,6 @@ export function registerOpenAICodexAuthRoutes(
                     200,
                     await imageTools.updateFastMode(
                       fastModeSettingsPatch(await readSettingsBody(req))
-                    )
-                  );
-                } catch (error: unknown) {
-                  return json(res, 400, { error: safeMessage(error) });
-                }
-              },
-            }),
-            ctx.webServer.register({
-              kind: "exact",
-              path: OPENAI_CODEX_MODEL_FALLBACK_SETTINGS_PATH,
-              handler: async (req, res) => {
-                if (!(await authorize(req, res))) return;
-                if (req.method === "GET")
-                  return json(res, 200, imageTools.modelFallbackSnapshot());
-                if (req.method !== "POST")
-                  return json(res, 405, { error: "method not allowed" });
-                try {
-                  return json(
-                    res,
-                    200,
-                    await imageTools.updateModelFallback(
-                      modelFallbackSettingsPatch(await readSettingsBody(req))
                     )
                   );
                 } catch (error: unknown) {

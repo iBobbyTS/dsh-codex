@@ -35,22 +35,17 @@ describe("ImageToolPolicy", () => {
     context = attach(policy);
 
     expect(policy.snapshot()).toEqual({
-      modifyReadImage: true,
       shareImagegenWithOtherModels: true,
       imageGenerationModel: "gpt-image-2",
     });
     expect(policy.responseApiSnapshot()).toEqual({
       reasoningSummary: "auto",
-      useWebSocketContextReuse: false,
       useNativeCompaction: false,
     });
     expect(policy.contextWindowSnapshot()).toEqual({
       contextWindow: null,
     });
     expect(policy.fastModeSnapshot()).toEqual({ fastModeDefault: false });
-    expect(policy.modelFallbackSnapshot()).toEqual({
-      automaticModelFallback: false,
-    });
     expect(policy.proxySnapshot()).toEqual({
       proxyMode: "off",
       proxyUrl: "",
@@ -65,50 +60,27 @@ describe("ImageToolPolicy", () => {
       contextWindow: 512_000,
     });
     await policy.updateFastMode({ fastModeDefault: true });
-    await policy.updateModelFallback({ automaticModelFallback: true });
     await policy.updateProxy({
       proxyMode: "scoped",
       proxyUrl: "http://127.0.0.1:7890",
     });
 
     expect(policy.snapshot()).toEqual({
-      modifyReadImage: true,
       shareImagegenWithOtherModels: false,
       imageGenerationModel: "gpt-image-2.5-flare",
     });
     expect(policy.responseApiSnapshot()).toEqual({
       reasoningSummary: "concise",
-      useWebSocketContextReuse: false,
       useNativeCompaction: true,
     });
     expect(policy.contextWindowSnapshot()).toEqual({
       contextWindow: 512_000,
     });
     expect(policy.fastModeSnapshot()).toEqual({ fastModeDefault: true });
-    expect(policy.modelFallbackSnapshot()).toEqual({
-      automaticModelFallback: true,
-    });
     expect(policy.proxySnapshot()).toEqual({
       proxyMode: "scoped",
       proxyUrl: "http://127.0.0.1:7890",
     });
-  });
-
-  it("notifies the read_image enhancer when its live setting changes", async () => {
-    const policy = new ImageToolPolicy({
-      modifyReadImage: true,
-      shareImagegenWithOtherModels: false,
-    });
-    context = attach(policy);
-    let changes = 0;
-    policy.watchImagePreferences(() => {
-      changes++;
-    });
-
-    await policy.update({ modifyReadImage: false });
-
-    expect(policy.snapshot().modifyReadImage).toBe(false);
-    expect(changes).toBe(1);
   });
 
   it("keeps Codex imagegen access while applying its toggle to another provider", () => {

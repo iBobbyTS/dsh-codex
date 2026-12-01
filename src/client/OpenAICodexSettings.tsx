@@ -8,7 +8,6 @@ import type {
   ImageToolPreferences,
   ModelCatalogEntry,
   ModelCatalogSettings,
-  ModelFallbackPreferences,
   ResponseApiPreferences,
   SearchPreferences,
 } from "../tool-policy.ts";
@@ -31,8 +30,6 @@ const IMAGE_TOOLS_PATH = "/plugins/dsh-openai-codex/image-tools";
 const RESPONSE_API_PATH = "/plugins/dsh-openai-codex/response-api";
 const MODEL_CATALOG_PATH = "/plugins/dsh-openai-codex/models";
 const FAST_MODE_SETTINGS_PATH = "/plugins/dsh-openai-codex/fast-mode-default";
-const MODEL_FALLBACK_SETTINGS_PATH =
-  "/plugins/dsh-openai-codex/model-fallback";
 const PROXY_PATH = "/plugins/dsh-openai-codex/proxy";
 const POLL_INTERVAL_MS = 1_000;
 const USAGE_POLL_INTERVAL_MS = 60_000;
@@ -677,13 +674,6 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
   const [fastMode, setFastMode] = useState<FastModePreferences | undefined>();
   const [fastModeBusy, setFastModeBusy] = useState(false);
   const [fastModeError, setFastModeError] = useState<string | undefined>();
-  const [modelFallback, setModelFallback] = useState<
-    ModelFallbackPreferences | undefined
-  >();
-  const [modelFallbackBusy, setModelFallbackBusy] = useState(false);
-  const [modelFallbackError, setModelFallbackError] = useState<
-    string | undefined
-  >();
   const [proxy, setProxy] = useState<ProxyPreferences | undefined>();
   const [proxyDraft, setProxyDraft] = useState("");
   const [proxyBusy, setProxyBusy] = useState(false);
@@ -777,19 +767,6 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
       },
       () => {
         setFastModeError(t("fastModeSettingsFailed"));
-      }
-    );
-  }, [t]);
-  useEffect(() => {
-    void jsonRequest<ModelFallbackPreferences>(
-      MODEL_FALLBACK_SETTINGS_PATH
-    ).then(
-      (value) => {
-        setModelFallback(value);
-        setModelFallbackError(undefined);
-      },
-      () => {
-        setModelFallbackError(t("modelFallbackSettingsFailed"));
       }
     );
   }, [t]);
@@ -1010,26 +987,6 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
     }
   };
 
-  const updateModelFallback = async (
-    patch: Partial<ModelFallbackPreferences>
-  ): Promise<void> => {
-    setModelFallbackBusy(true);
-    setModelFallbackError(undefined);
-    try {
-      setModelFallback(
-        await jsonRequest<ModelFallbackPreferences>(
-          MODEL_FALLBACK_SETTINGS_PATH,
-          "POST",
-          patch
-        )
-      );
-    } catch {
-      setModelFallbackError(t("modelFallbackSettingsFailed"));
-    } finally {
-      setModelFallbackBusy(false);
-    }
-  };
-
   const copyTrustedOriginCommand = async (): Promise<void> => {
     setCopyFailed(false);
     try {
@@ -1175,31 +1132,6 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
       </div>
       <div style={cardStyle}>
         <div>
-          <h3 style={quotaTitleStyle}>{t("modelFallback")}</h3>
-          <p style={{ ...bodyStyle, marginTop: 5 }}>
-            {t("modelFallbackIntro")}
-          </p>
-        </div>
-        <div style={toggleRowStyle}>
-          <span style={toggleCopyStyle}>
-            <span style={statusStyle}>{t("automaticModelFallback")}</span>
-            <span style={bodyStyle}>{t("automaticModelFallbackHint")}</span>
-          </span>
-          <PreferenceToggle
-            label={t("automaticModelFallback")}
-            disabled={modelFallback === undefined || modelFallbackBusy}
-            checked={modelFallback?.automaticModelFallback ?? false}
-            onChange={(checked) => {
-              void updateModelFallback({ automaticModelFallback: checked });
-            }}
-          />
-        </div>
-        {modelFallbackError === undefined ? null : (
-          <p style={errorStyle}>{modelFallbackError}</p>
-        )}
-      </div>
-      <div style={cardStyle}>
-        <div>
           <h3 style={quotaTitleStyle}>{t("proxy")}</h3>
           <p style={{ ...bodyStyle, marginTop: 5 }}>{t("proxyIntro")}</p>
         </div>
@@ -1327,20 +1259,6 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
         <p style={bodyStyle}>{t("imageGenerationModelHint")}</p>
         <div style={toggleRowStyle}>
           <span style={toggleCopyStyle}>
-            <span style={statusStyle}>{t("modifyReadImage")}</span>
-            <span style={bodyStyle}>{t("modifyReadImageHint")}</span>
-          </span>
-          <PreferenceToggle
-            label={t("modifyReadImage")}
-            disabled={imageTools === undefined || imageToolsBusy}
-            checked={imageTools?.modifyReadImage ?? false}
-            onChange={(checked) => {
-              void updateImageTool({ modifyReadImage: checked });
-            }}
-          />
-        </div>
-        <div style={toggleRowStyle}>
-          <span style={toggleCopyStyle}>
             <span style={statusStyle}>{t("shareImagegen")}</span>
             <span style={bodyStyle}>{t("shareImagegenHint")}</span>
           </span>
@@ -1385,20 +1303,6 @@ export function OpenAICodexSettings({ t }: OpenAICodexSettingsProps) {
               <option key={summary} value={summary}>{t(`reasoningSummary.${summary}`)}</option>
             ))}
           </select>
-        </div>
-        <div style={toggleRowStyle}>
-          <span style={toggleCopyStyle}>
-            <span style={statusStyle}>{t("webSocketContextReuse")}</span>
-            <span style={bodyStyle}>{t("webSocketContextReuseHint")}</span>
-          </span>
-          <PreferenceToggle
-            label={t("webSocketContextReuse")}
-            disabled={responseApi === undefined || responseApiBusy}
-            checked={responseApi?.useWebSocketContextReuse ?? false}
-            onChange={(checked) => {
-              void updateResponseApi({ useWebSocketContextReuse: checked });
-            }}
-          />
         </div>
         <div style={toggleRowStyle}>
           <span style={toggleCopyStyle}>

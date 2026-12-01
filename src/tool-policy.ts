@@ -14,7 +14,6 @@ import type { ReasoningSummary } from "./reasoning-summary.ts";
 
 /** User-controlled image-tool integration. */
 export interface ImageToolPreferences {
-  modifyReadImage: boolean;
   shareImagegenWithOtherModels: boolean;
   imageGenerationModel: OpenAICodexImageModel;
 }
@@ -27,7 +26,6 @@ export interface SearchPreferences {
 /** Request preferences used only by the OpenAI Codex adapter. */
 export interface ResponseApiPreferences {
   reasoningSummary: ReasoningSummary;
-  useWebSocketContextReuse: boolean;
   useNativeCompaction: boolean;
 }
 
@@ -57,12 +55,6 @@ export interface FastModePreferences {
   fastModeDefault: boolean;
 }
 
-/** Server-authorized model recovery behavior. */
-export interface ModelFallbackPreferences {
-  /** Follow a fallback explicitly authorized by the current account response. */
-  automaticModelFallback: boolean;
-}
-
 /** Browser projection containing both available and currently visible models. */
 export interface ModelCatalogSettings extends ModelCatalogPreferences {
   availableModels: ModelCatalogEntry[];
@@ -75,7 +67,6 @@ interface OpenAICodexPreferences
     ResponseApiPreferences,
     ContextWindowPreferences,
     FastModePreferences,
-    ModelFallbackPreferences,
     ProxyPreferences {
   models?: string[] | undefined;
   modelContextWindows?: Record<string, number | null> | undefined;
@@ -85,7 +76,6 @@ const DEFAULT_MODEL_WINDOWS: Readonly<Record<string, number | null>> = Object.fr
 
 /** Defaults keep generic vision-model interoperability enabled. */
 export const DEFAULT_IMAGE_TOOL_PREFERENCES: ImageToolPreferences = {
-  modifyReadImage: true,
   shareImagegenWithOtherModels: true,
   imageGenerationModel: DEFAULT_OPENAI_CODEX_IMAGE_MODEL,
 };
@@ -94,10 +84,9 @@ export const DEFAULT_SEARCH_PREFERENCES: SearchPreferences = {
   useCodexSearch: false,
 };
 
-/** Conservative defaults preserve the established stateless Harness behavior. */
+/** Defaults for Codex Responses settings. */
 export const DEFAULT_RESPONSE_API_PREFERENCES: ResponseApiPreferences = {
   reasoningSummary: DEFAULT_REASONING_SUMMARY,
-  useWebSocketContextReuse: false,
   useNativeCompaction: false,
 };
 
@@ -111,16 +100,10 @@ export const DEFAULT_FAST_MODE_PREFERENCES: FastModePreferences = {
   fastModeDefault: false,
 };
 
-/** Never change the selected request route until the user opts in. */
-export const DEFAULT_MODEL_FALLBACK_PREFERENCES: ModelFallbackPreferences = {
-  automaticModelFallback: false,
-};
-
 /** Live policy shared by the host tools, Codex adapter, and settings HTTP surface. */
 export class ImageToolPolicy {
   private current: OpenAICodexPreferences;
   private persist: ((patch: Partial<OpenAICodexPreferences>) => Promise<void>) | undefined;
-  private readonly imageWatchers = new Set<() => void>();
   private readonly proxyWatchers = new Set<() => void>();
   private windowUpdates = Promise.resolve();
   private readonly resolveModelCatalog: () => readonly ModelCatalogEntry[];
@@ -145,7 +128,6 @@ export class ImageToolPolicy {
       ...DEFAULT_RESPONSE_API_PREFERENCES,
       ...DEFAULT_CONTEXT_WINDOW_PREFERENCES,
       ...DEFAULT_FAST_MODE_PREFERENCES,
-      ...DEFAULT_MODEL_FALLBACK_PREFERENCES,
       ...DEFAULT_PROXY_PREFERENCES,
       ...base,
       models: base.models === undefined ? undefined : [...base.models],
@@ -176,17 +158,8 @@ export class ImageToolPolicy {
   /** Return a detached settings projection for the browser. */
   snapshot(): ImageToolPreferences {
     return {
-      modifyReadImage: this.current.modifyReadImage,
       shareImagegenWithOtherModels: this.current.shareImagegenWithOtherModels,
       imageGenerationModel: this.current.imageGenerationModel,
-    };
-  }
-
-  /** Observe live changes that add or remove the scoped `read_image` enhancement. */
-  watchImagePreferences(listener: () => void): () => void {
-    this.imageWatchers.add(listener);
-    return () => {
-      this.imageWatchers.delete(listener);
     };
   }
 
@@ -212,7 +185,6 @@ export class ImageToolPolicy {
   responseApiSnapshot(): ResponseApiPreferences {
     return {
       reasoningSummary: this.current.reasoningSummary,
-      useWebSocketContextReuse: this.current.useWebSocketContextReuse,
       useNativeCompaction: this.current.useNativeCompaction,
     };
   }
@@ -253,21 +225,6 @@ export class ImageToolPolicy {
   ): Promise<FastModePreferences> {
     await this.commit(patch);
     return this.fastModeSnapshot();
-  }
-
-  /** Return whether backend-authorized automatic model recovery is enabled. */
-  modelFallbackSnapshot(): ModelFallbackPreferences {
-    return {
-      automaticModelFallback: this.current.automaticModelFallback,
-    };
-  }
-
-  /** Persist the automatic model fallback toggle. */
-  async updateModelFallback(
-    patch: Partial<ModelFallbackPreferences>
-  ): Promise<ModelFallbackPreferences> {
-    await this.commit(patch);
-    return this.modelFallbackSnapshot();
   }
 
   /** Return the live provider proxy mode and explicit URL. */
@@ -363,17 +320,10 @@ export class ImageToolPolicy {
     // Keep saved ids if the remote Codex catalog is temporarily unavailable.
     // Discovery filters against the current catalog without deleting preferences.
     next = { ...next, models: next.models === undefined ? undefined : [...next.models] };
-    const imageChanged =
-      next.modifyReadImage !== this.current.modifyReadImage ||
-      next.shareImagegenWithOtherModels !==
-        this.current.shareImagegenWithOtherModels;
     const proxyChanged =
       next.proxyMode !== this.current.proxyMode ||
       next.proxyUrl !== this.current.proxyUrl;
     this.current = next;
-    if (imageChanged) {
-      for (const listener of this.imageWatchers) listener();
-    }
     if (proxyChanged) {
       for (const listener of this.proxyWatchers) listener();
     }

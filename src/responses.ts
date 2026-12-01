@@ -1,12 +1,11 @@
-/** Codex WebSocket transport selection and native compaction experiments. */
+/** Codex Responses transport and native compaction. */
 
 import {
   createAssistantMessageEventStream,
   getCurrentSystemPrompt,
   getCurrentTools,
-  normalizeContext,
 } from '@earendil-works/pi-ai'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type {
   AssistantMessage,
   AssistantMessageEventStream,
@@ -22,7 +21,7 @@ import {
   convertResponsesMessages,
   convertResponsesTools,
 } from '@earendil-works/pi-ai/api/openai-responses-shared'
-import type { Dispatcher, WebSocket } from 'undici'
+import type { Dispatcher } from 'undici'
 import { CodexResponsesWebSocket, decodeCodexHeaders } from './responses-websocket.ts'
 import type { ResponseApiPreferences } from './tool-policy.ts'
 import { getOpenAICodexModelCapabilities } from './model-catalog.ts'
@@ -39,22 +38,27 @@ const TURN_STATE_HEADER = 'x-codex-turn-state'
 const ROUTING_HINT_HEADER = 'x-codex-routing-hint'
 const LITE_HEADER = 'x-openai-internal-codex-responses-lite'
 const MAX_TURN_STATES = 512
+const STARTUP_PREWARM_MS = 15_000
 
 type JsonRecord = Record<string, unknown>
 
 export interface OpenAICodexResponseRuntimeOptions {
   usesResponsesLite?: (modelId: string, model: Model<Api>) => boolean
   getTurnId?: (sessionId: string) => string | undefined
+  getRetryScope?: (sessionId: string) => string | undefined
   transformPayload?: (payload: JsonRecord, modelId: string, nativeCompaction: boolean) => JsonRecord
   onResponseHeaders?: (headers: Headers, accountId: string) => void
   onWebSocketEvent?: (event: unknown, accountId: string) => void
+  onModelsEtag?: (etag: string, accountId: string) => void
   getWebSocketDispatcher?: () => Dispatcher | undefined
-  connectWebSocket?: (url: string, headers: Headers, onUpgrade: (headers: Headers) => void) => WebSocket
+  connectWebSocket?: ConstructorParameters<typeof CodexResponsesWebSocket>[0]
+  refreshWebSocketAuth?: (access: string, account: string, signal?: AbortSignal) => Promise<string | undefined>
 }
+
+type SocketRequest = Parameters<CodexResponsesWebSocket['fetch']>[0]
 
 interface TurnState {
   readonly turn: string
-  readonly model: string
   readonly account: string
   token?: string
 }
@@ -367,6 +371,19 @@ function requestSignal(signal: AbortSignal | undefined, timeoutMs: number | unde
   return signal === undefined ? timeout : AbortSignal.any([signal, timeout])
 }
 
+async function waitForStartup(startup: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) return await startup
+  signal.throwIfAborted()
+  const interrupted = Promise.withResolvers<never>()
+  const abort = (): void => interrupted.reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    await Promise.race([startup, interrupted.promise])
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 /** Parse the V2 compaction item from a normal Responses SSE stream. */
 async function compactResponse(response: Response, retained: readonly unknown[]): Promise<CompactResponse> {
   if (response.body === null) throw new Error('OpenAI Codex compact response had no body')
@@ -424,6 +441,9 @@ async function compactResponse(response: Response, retained: readonly unknown[])
       if (done) break
     }
     if (buffer.trim().length > 0) consumeEvent(buffer)
+  } catch (error: unknown) {
+    void reader.cancel().catch(() => undefined)
+    throw error
   } finally {
     reader.releaseLock()
   }
@@ -443,11 +463,26 @@ function retainedCompactionInput(input: readonly unknown[]): unknown[] {
   ))
 }
 
+/** The startup baseline carries the finalized instructions and tools without a new user turn. */
+function startupBody(request: RequestInit, body: unknown): RequestInit | undefined {
+  if (!isRecord(body) || !Array.isArray(body['input'])) return undefined
+  const input: unknown[] = []
+  for (const item of body['input']) {
+    if (!isRecord(item) || (item['type'] !== 'additional_tools' && item['role'] !== 'developer' && item['role'] !== 'system')) break
+    input.push(item)
+  }
+  const headers = new Headers(request.headers)
+  headers.delete('content-encoding')
+  headers.delete('content-length')
+  return { ...request, headers, body: JSON.stringify({ ...body, input }) }
+}
+
 /** Mutable request policy shared by the Harness adapter and its pi-ai provider. */
 export class OpenAICodexResponseRuntime {
   private readonly compactionCalls = new Map<string, number>()
   private readonly turnStates = new Map<string, TurnState>()
   private readonly websocket: CodexResponsesWebSocket
+  private readonly startups = new Map<string, Promise<void>>()
   private connectionGeneration = 0
 
   constructor(
@@ -462,12 +497,58 @@ export class OpenAICodexResponseRuntime {
     this.connectionGeneration++
     this.websocket.dispose()
     this.turnStates.clear()
+    this.startups.clear()
   }
 
   reset(): void {
     this.connectionGeneration++
     this.websocket.reset()
     this.turnStates.clear()
+    this.startups.clear()
+  }
+
+  /** Open the known session route while Harness is still preparing its first step. */
+  startSession(
+    sessionId: string,
+    model: string,
+    resolveAccess: () => Promise<string | undefined>,
+    signal?: AbortSignal,
+    tier?: 'priority',
+  ): void {
+    if (this.startups.has(sessionId)) return
+    const started = Promise.resolve().then(async () => {
+      const access = await resolveAccess()
+      if (this.startups.get(sessionId) !== started || signal?.aborted === true || access === undefined) return
+      const account = accountIdFromToken(access)
+      const headers = new Headers({
+        authorization: `Bearer ${access}`,
+        'chatgpt-account-id': account,
+        originator: 'pi',
+        'session-id': sessionId,
+        'x-client-request-id': sessionId,
+        [ROUTING_HINT_HEADER]: routingHint(model, tier === undefined ? undefined : { service_tier: tier }),
+      })
+      await this.websocket.prewarm({
+        endpoint: OPENAI_CODEX_RESPONSES_URL,
+        init: { headers, body: JSON.stringify({ model, store: false, input: [] }) },
+        sessionId,
+        ...signal === undefined ? {} : { signal },
+        onUpgrade: received => this.observeHeaders(received, account, true),
+        onEvent: event => this.observeSocketEvent(event, undefined, account),
+        turnState: () => undefined,
+      }, 'connect')
+    }).catch(() => undefined)
+    this.startups.set(sessionId, started)
+  }
+
+  endSession(sessionId: string): void {
+    this.startups.delete(sessionId)
+    this.turnStates.delete(sessionId)
+    this.websocket.endSession(sessionId)
+  }
+
+  takeStreamRetry(sessionId: string, scope: string): boolean {
+    return this.websocket.takeStreamRetry(sessionId, scope)
   }
 
   private ensureConnectionCurrent(generation: number): void {
@@ -505,8 +586,7 @@ export class OpenAICodexResponseRuntime {
     if (compaction && preferences.useNativeCompaction) {
       return this.nativeCompactionStream(provider, model, context, preferences.reasoningSummary, options)
     }
-    return this.standardStream(provider, model, context, options, preferences.reasoningSummary,
-      !compaction && preferences.useWebSocketContextReuse, !compaction)
+    return this.standardStream(provider, model, context, options, preferences.reasoningSummary, !compaction)
   }
 
   private standardStream(
@@ -515,18 +595,18 @@ export class OpenAICodexResponseRuntime {
     context: PiContext,
     options: SimpleStreamOptions | undefined,
     reasoningSummary: ReasoningSummary,
-    reuseWebSocketContext: boolean,
-    conversation = true,
+    startupAllowed = true,
   ): AssistantMessageEventStream {
     const firstParty = codexModel(model)
     const lite = firstParty && this.runtimeOptions.usesResponsesLite?.(model.id, model) === true
-    const sessionId = conversation ? options?.sessionId : undefined
+    const sessionId = options?.sessionId
     const turnId = sessionId === undefined ? undefined : this.runtimeOptions.getTurnId?.(sessionId)
+    const retryScope = sessionId === undefined ? undefined : this.runtimeOptions.getRetryScope?.(sessionId)
     const transport = options?.fetch ?? this.requestFetch
     const generation = this.connectionGeneration
     let hint = routingHint(model.id)
-    let settled: ((id: string | undefined, output: readonly unknown[]) => void) | undefined
-    const stream = provider.streamSimple(model, context, {
+    let finalBody: unknown
+    return provider.streamSimple(model, context, {
       ...options,
       transport: 'sse',
       fetch: async (input, init) => {
@@ -535,33 +615,51 @@ export class OpenAICodexResponseRuntime {
         const headers = new Headers(init.headers)
         if (firstParty) headers.set(ROUTING_HINT_HEADER, hint)
         const account = headers.get('chatgpt-account-id')
-        const state = this.getTurnState(sessionId, turnId, account, model.id)
+        const state = this.getTurnState(sessionId, turnId, account)
         if (state?.token !== undefined) headers.set(TURN_STATE_HEADER, state.token)
         if (lite) headers.set(LITE_HEADER, 'true')
         const request = { ...init, headers, redirect: 'error' as const }
-        const observe = (received: Headers): void => {
+        const observe = (received: Headers, websocket = false): void => {
           this.captureTurnState(state, received)
-          this.observeHeaders(received, account)
+          this.observeHeaders(received, account, websocket)
         }
-        if (firstParty && reuseWebSocketContext) {
-          const response = await this.websocket.fetch({
+        if (firstParty) {
+          const socketRequest: SocketRequest = {
             endpoint: OPENAI_CODEX_RESPONSES_URL,
             init: request,
-            ...options?.cacheRetention === 'none' || sessionId === undefined ? {} : { sessionId },
+            ...sessionId === undefined ? {} : { sessionId },
+            ...retryScope === undefined ? {} : { retryScope },
+            reuseContext: options?.cacheRetention !== 'none',
             ...options?.signal === undefined ? {} : { signal: options.signal },
             ...options?.websocketConnectTimeoutMs === undefined ? {} : { connectionTimeout: options.websocketConnectTimeoutMs },
             ...options?.timeoutMs === undefined ? {} : { idleTimeout: options.timeoutMs },
-            onUpgrade: observe,
-            onEvent: (event) => {
-              if (event['type'] === 'response.metadata') {
-                this.captureTurnState(state, decodeCodexHeaders(event['headers']))
-              } else if (event['type'] === 'codex.rate_limits' && account !== null) {
-                try { this.runtimeOptions.onWebSocketEvent?.(event, account) } catch { /* Observation is best effort. */ }
-              }
-            },
+            onUpgrade: received => observe(received, true),
+            onEvent: event => this.observeSocketEvent(event, state, account),
             turnState: () => state?.token,
-            registerCompletion: (finalize) => { settled = finalize },
-          })
+          }
+          const startup = !startupAllowed || sessionId === undefined ? undefined : this.startups.get(sessionId)
+          if (startup !== undefined && sessionId !== undefined) {
+            await waitForStartup(startup, options?.signal ?? request.signal ?? undefined)
+            if (this.startups.get(sessionId) === startup) {
+              this.startups.delete(sessionId)
+              this.ensureConnectionCurrent(generation)
+              const baseline = options?.cacheRetention === 'none' ? undefined : startupBody(request, finalBody)
+              if (baseline !== undefined) {
+                const timeout = AbortSignal.timeout(STARTUP_PREWARM_MS)
+                const callerSignal = options?.signal ?? request.signal
+                const signal = callerSignal == null ? timeout : AbortSignal.any([callerSignal, timeout])
+                await this.websocket.prewarm({
+                  ...socketRequest,
+                  init: { ...baseline, signal },
+                  signal,
+                  onEvent: event => this.observeSocketEvent(event, undefined, account),
+                  turnState: () => undefined,
+                }, 'generate')
+              }
+            }
+          }
+          this.ensureConnectionCurrent(generation)
+          const response = await this.fetchWebSocket(socketRequest, headers, account, generation)
           if (response !== undefined) return response
           this.ensureConnectionCurrent(generation)
           // A failed warm-up can still have established this turn's routing token.
@@ -577,32 +675,52 @@ export class OpenAICodexResponseRuntime {
         const expanded = { ...payload, input }
         const custom = this.runtimeOptions.transformPayload?.(expanded, model.id, false) ?? expanded
         const transformed = firstParty ? responsesPayload(custom, lite, model, reasoningSummary) : custom
-        const body = await options?.onPayload?.(transformed, payloadModel) ?? transformed
-        if (firstParty && isRecord(body)) hint = routingHint(model.id, body)
+        const supplied = await options?.onPayload?.(transformed, payloadModel) ?? transformed
+        if (!firstParty) return supplied
+        if (!isRecord(supplied)) throw new Error('OpenAI Codex generated a non-object Responses payload')
+        const body = { ...supplied, store: false }
+        finalBody = body
+        hint = routingHint(model.id, body)
         return body
       },
     })
-    if (reuseWebSocketContext) {
-      void stream.result().then(output => {
-        if (settled === undefined) return
-        if (output.responseId === undefined || output.stopReason === 'error' || output.stopReason === 'aborted') {
-          settled(undefined, [])
-          return
-        }
-        const items = convertResponsesMessages(model, normalizeContext({ messages: [output] }), CODEX_TOOL_CALL_PROVIDERS, {
-          includeSystemPrompt: false,
-        }).filter(item => item.type !== 'function_call_output' && item.type !== 'custom_tool_call_output')
-        settled(output.responseId, items)
-      }).catch(() => settled?.(undefined, []))
-    }
-    return stream
   }
 
-  private getTurnState(session: string | undefined, turn: string | undefined, account: string | null, model: string): TurnState | undefined {
+  private async fetchWebSocket(
+    request: SocketRequest,
+    headers: Headers,
+    account: string | null,
+    generation: number,
+  ): Promise<Response | undefined> {
+    const response = await this.websocket.fetch(request)
+    const authorization = headers.get('authorization')
+    if (response?.status !== 401 || account === null || authorization?.startsWith('Bearer ') !== true
+      || this.runtimeOptions.refreshWebSocketAuth === undefined) return response
+
+    const renewed = await this.runtimeOptions.refreshWebSocketAuth(authorization.slice(7), account, request.signal)
+    this.ensureConnectionCurrent(generation)
+    request.signal?.throwIfAborted()
+    if (renewed === undefined || accountIdFromToken(renewed) !== account) return response
+    await response.body?.cancel()
+    headers.set('authorization', `Bearer ${renewed}`)
+    return await this.websocket.fetch(request)
+  }
+
+  private observeSocketEvent(event: JsonRecord, state: TurnState | undefined, account: string | null): void {
+    if (event['type'] === 'response.metadata') {
+      this.captureTurnState(state, decodeCodexHeaders(event['headers']))
+    } else if (event['type'] === 'codex.response.metadata') {
+      this.observeModelsEtag(decodeCodexHeaders(event['headers']), account)
+    } else if (event['type'] === 'codex.rate_limits' && account !== null) {
+      try { this.runtimeOptions.onWebSocketEvent?.(event, account) } catch { /* Observation is best effort. */ }
+    }
+  }
+
+  private getTurnState(session: string | undefined, turn: string | undefined, account: string | null): TurnState | undefined {
     if (session === undefined || turn === undefined || account === null || this.runtimeOptions.getTurnId?.(session) !== turn) return undefined
     let state = this.turnStates.get(session)
-    if (state?.turn !== turn || state.model !== model || state.account !== account) {
-      state = { turn, model, account }
+    if (state?.turn !== turn || state.account !== account) {
+      state = { turn, account }
     }
     this.turnStates.delete(session)
     this.turnStates.set(session, state)
@@ -620,9 +738,16 @@ export class OpenAICodexResponseRuntime {
     }
   }
 
-  private observeHeaders(headers: Headers, account: string | null): void {
+  private observeHeaders(headers: Headers, account: string | null, websocket = false): void {
     if (account === null) return
+    if (websocket) this.observeModelsEtag(headers, account)
     try { this.runtimeOptions.onResponseHeaders?.(headers, account) } catch { /* Observation is best effort. */ }
+  }
+
+  private observeModelsEtag(headers: Headers, account: string | null): void {
+    const etag = headers.get('x-models-etag')
+    if (account === null || etag === null || etag.length === 0 || etag.length > 1024) return
+    try { this.runtimeOptions.onModelsEtag?.(etag, account) } catch { /* Observation is best effort. */ }
   }
 
   private nativeCompactionStream(
@@ -642,7 +767,7 @@ export class OpenAICodexResponseRuntime {
       error => {
         const source = options?.signal?.aborted === true || generation !== this.connectionGeneration
           ? failedStream(model, error, options?.signal)
-          : this.standardStream(provider, model, context, options, reasoningSummary, false, false)
+          : this.standardStream(provider, model, context, options, reasoningSummary, false)
         void (async () => { for await (const event of source) target.push(event) })()
       },
     )
@@ -692,17 +817,18 @@ export class OpenAICodexResponseRuntime {
       ...mappedEffort === undefined || mappedEffort === null
         ? {}
         : { reasoning: { effort: mappedEffort } },
-      ...options?.sessionId === undefined ? {} : { prompt_cache_key: options.sessionId },
+      ...options?.sessionId === undefined || options.cacheRetention === 'none' ? {} : { prompt_cache_key: options.sessionId },
       text: { verbosity: 'low' },
     }
     const lite = codexModel(model) && this.runtimeOptions.usesResponsesLite?.(model.id, model) === true
     const transformed = this.runtimeOptions.transformPayload?.(rawPayload, model.id, true) ?? rawPayload
     const retained = retainedCompactionInput(Array.isArray(transformed['input']) ? transformed['input'] : input)
-    let body: unknown = responsesPayload(transformed, lite, model, reasoningSummary)
+    let supplied: unknown = responsesPayload(transformed, lite, model, reasoningSummary)
     if (options?.onPayload !== undefined) {
-      body = await options.onPayload(body, model) ?? body
+      supplied = await options.onPayload(supplied, model) ?? supplied
     }
-    if (!isRecord(body)) throw new Error('OpenAI Codex generated a non-object compact Responses payload')
+    if (!isRecord(supplied)) throw new Error('OpenAI Codex generated a non-object compact Responses payload')
+    const body = { ...supplied, store: false }
     const headers = new Headers(model.headers)
     for (const [key, value] of Object.entries(options?.headers ?? {})) {
       if (value === null) headers.delete(key)
@@ -722,7 +848,47 @@ export class OpenAICodexResponseRuntime {
       headers.set('x-client-request-id', options.sessionId)
     }
     headers.set(ROUTING_HINT_HEADER, routingHint(model.id, body))
-    const maxRetries = Math.min(MAX_NATIVE_COMPACTION_RETRIES, Math.max(0, options?.maxRetries ?? MAX_NATIVE_COMPACTION_RETRIES))
+    const maxRetries = MAX_NATIVE_COMPACTION_RETRIES
+    const sessionId = options?.sessionId
+    const turnId = sessionId === undefined ? undefined : this.runtimeOptions.getTurnId?.(sessionId)
+    const retryScope = sessionId === undefined ? undefined : `compact:${this.runtimeOptions.getRetryScope?.(sessionId) ?? randomUUID()}`
+    const state = this.getTurnState(sessionId, turnId, account)
+    const observe = (received: Headers, websocket = false): void => {
+      this.captureTurnState(state, received)
+      this.observeHeaders(received, account, websocket)
+    }
+    const init = { method: 'POST', headers, redirect: 'error' as const, body: JSON.stringify(body) }
+    if (codexModel(model)) {
+      const startup = sessionId === undefined ? undefined : this.startups.get(sessionId)
+      if (startup !== undefined) await waitForStartup(startup, options?.signal)
+      const request: SocketRequest = {
+        endpoint: OPENAI_CODEX_RESPONSES_URL,
+        init,
+        ...sessionId === undefined ? {} : { sessionId },
+        ...retryScope === undefined ? {} : { retryScope },
+        ...options?.signal === undefined ? {} : { signal: options.signal },
+        ...options?.websocketConnectTimeoutMs === undefined ? {} : { connectionTimeout: options.websocketConnectTimeoutMs },
+        ...options?.timeoutMs === undefined ? {} : { idleTimeout: options.timeoutMs },
+        reuseContext: options?.cacheRetention !== 'none',
+        maxRetries,
+        onUpgrade: received => observe(received, true),
+        onEvent: event => this.observeSocketEvent(event, state, account),
+        turnState: () => state?.token,
+      }
+      for (;;) {
+        this.ensureConnectionCurrent(generation)
+        const response = await this.fetchWebSocket(request, headers, account, generation)
+        if (response === undefined) break
+        await options?.onResponse?.({ status: response.status, headers: responseHeaders(response.headers) }, model)
+        if (!response.ok) throw new Error(`OpenAI Codex compact request failed with HTTP ${response.status}`)
+        try {
+          return await compactResponse(response, retained)
+        } catch (error: unknown) {
+          if (sessionId === undefined || retryScope === undefined || !this.takeStreamRetry(sessionId, retryScope)) throw error
+        }
+      }
+    }
+    if (state?.token !== undefined) headers.set(TURN_STATE_HEADER, state.token)
     let lastError: unknown
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       this.ensureConnectionCurrent(generation)
@@ -730,10 +896,7 @@ export class OpenAICodexResponseRuntime {
       try {
         const signal = requestSignal(options?.signal, options?.timeoutMs)
         response = await (options?.fetch ?? this.requestFetch)(OPENAI_CODEX_RESPONSES_URL, {
-          method: 'POST',
-          headers,
-          redirect: 'error',
-          body: JSON.stringify(body),
+          ...init,
           ...signal === undefined ? {} : { signal },
         })
       } catch (error: unknown) {
@@ -742,7 +905,7 @@ export class OpenAICodexResponseRuntime {
         await waitForRetry(Math.min(4_000, 500 * 2 ** attempt), options?.signal)
         continue
       }
-      this.observeHeaders(response.headers, account)
+      observe(response.headers)
       await options?.onResponse?.({ status: response.status, headers: responseHeaders(response.headers) }, model)
       if (response.ok) return await compactResponse(response, retained)
       const detail = (await response.text()).slice(0, 1000)

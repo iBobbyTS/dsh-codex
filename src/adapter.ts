@@ -9,7 +9,7 @@ import type {
   Provider,
   SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { openaiCodexProvider } from "./oauth-provider.ts";
+import { openaiCodexProvider, refreshOpenAICodexCredential } from "./oauth-provider.ts";
 import { resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
 import type {
   GenerateOptions,
@@ -38,61 +38,21 @@ import {
   OpenAICodexModelCatalog,
 } from "./model-catalog.ts";
 
-/** Backend-authorized Luna Reserve route, hidden from discovery. */
-export const OPENAI_CODEX_LUNA_RESERVE_MODEL = "gpt-reserve";
-
-/**
- * Make the official hidden Reserve route exactly resolvable without advertising
- * it for manual selection. Codex borrows Luna's model capabilities for Reserve.
- */
-function withOpenAICodexLunaReserve(provider: Provider): Provider {
-  const getModels = provider.getModels;
-  let sourceModels: ReturnType<Provider["getModels"]> | undefined;
-  let reserveModels: ReturnType<Provider["getModels"]> | undefined;
-  return {
-    ...provider,
-    getModels() {
-      const models = getModels.call(provider);
-      if (models === sourceModels && reserveModels !== undefined)
-        return reserveModels;
-      if (models.some((model) => model.id === OPENAI_CODEX_LUNA_RESERVE_MODEL))
-        return models;
-      const luna = models.find((model) => model.id.endsWith("-luna"));
-      const next = luna === undefined
-        ? models
-        : [
-            ...models,
-            {
-              ...luna,
-              id: OPENAI_CODEX_LUNA_RESERVE_MODEL,
-              name: "Luna Reserve",
-            },
-          ];
-      sourceModels = models;
-      reserveModels = next;
-      return next;
-    },
-  };
-}
-
 /** Discover selectable models from the account's authenticated catalog. */
 export function createOpenAICodexModelProvider(
   requestFetch?: typeof globalThis.fetch,
   credentials?: OpenAICodexCredentialStore,
-): Provider & { refreshCatalog(): Promise<boolean>; invalidateCatalog(): void } {
+): Provider & { refreshCatalog(etag?: string): Promise<boolean>; invalidateCatalog(): void } {
   const provider = openaiCodexProvider(requestFetch);
   const catalog = new OpenAICodexModelCatalog(
     credentials === undefined ? undefined : { credentials, fetch: requestFetch ?? globalThis.fetch },
   );
-  const augmented = withOpenAICodexLunaReserve({
+  return {
     ...provider,
     getModels: () => catalog.getModels(),
-  });
-  return {
-    ...augmented,
-    async refreshCatalog() {
+    async refreshCatalog(etag) {
       const previous = catalog.getModels();
-      return previous !== await catalog.refresh();
+      return previous !== await catalog.refresh(etag);
     },
     invalidateCatalog: () => catalog.invalidateRemote(),
   };
@@ -104,7 +64,6 @@ export function openAICodexModelCatalog(
 ): readonly ModelCatalogEntry[] {
   return provider
     .getModels()
-    .filter((model) => model.id !== OPENAI_CODEX_LUNA_RESERVE_MODEL)
     .map((model) => ({
       id: model.id,
       name: model.name,
@@ -333,7 +292,7 @@ export function withOpenAICodexFastMode(
           if (!isPayloadRecord(nextPayload)) return nextPayload;
           const { service_tier: suppliedTier, ...body } = nextPayload;
           const tier = enabled ? "priority" : suppliedTier === "fast" ? "priority" : suppliedTier;
-          if (model.id === OPENAI_CODEX_LUNA_RESERVE_MODEL || typeof tier !== "string" || tier === "default")
+          if (typeof tier !== "string" || tier === "default")
             return body;
           return tier === "flex" || tiers?.includes(tier) === true
             ? { ...body, service_tier: tier }
@@ -358,7 +317,6 @@ function withOpenAICodexContextWindow(
       return getModels
         .call(provider)
         .map((model) => {
-          if (model.id === OPENAI_CODEX_LUNA_RESERVE_MODEL) return model;
           const override = modelContextWindows && Object.hasOwn(modelContextWindows, model.id)
             ? modelContextWindows[model.id] ?? contextWindow : contextWindow;
           return override == null ? model : { ...model, contextWindow: override };
@@ -410,15 +368,17 @@ class OpenAICodexAdapter extends PiAiAdapter {
     private readonly refreshCatalog: (() => Promise<void>) | undefined,
     private readonly knowsModel: (model: string) => boolean,
     private readonly visibleModelIds: (() => readonly string[]) | undefined,
+    private readonly startupRoute: (model: string, sessionId: string) => {
+      resolveAccess: () => Promise<string | undefined>;
+      tier?: "priority";
+    },
   ) {
     super(options);
   }
 
   override async listModels(provider: string) {
     await this.refreshCatalog?.();
-    const models = (await super.listModels(provider)).filter(
-      (model) => model.id !== OPENAI_CODEX_LUNA_RESERVE_MODEL
-    );
+    const models = await super.listModels(provider);
     const visibleModelIds = this.visibleModelIds?.();
     if (visibleModelIds === undefined) return models;
     const visible = new Set(visibleModelIds);
@@ -476,6 +436,19 @@ class OpenAICodexAdapter extends PiAiAdapter {
     this.responses.reset();
   }
 
+  startResponseSession(sessionId: string, model: string, signal?: AbortSignal): void {
+    const route = this.startupRoute(model, sessionId);
+    this.responses.startSession(sessionId, model, route.resolveAccess, signal, route.tier);
+  }
+
+  endResponseSession(sessionId: string): void {
+    this.responses.endSession(sessionId);
+  }
+
+  takeResponseRetry(sessionId: string, scope: string): boolean {
+    return this.responses.takeStreamRetry(sessionId, scope);
+  }
+
   closeResponses(): void {
     this.responses.dispose();
   }
@@ -500,6 +473,10 @@ export function createOpenAICodexAdapter(
   responseOptions: OpenAICodexResponseRuntimeOptions & { refreshCatalog?: () => Promise<void>; modelContextWindows?: () => Readonly<Record<string, number | null>> } = {},
 ): OpenAICodexAdapter {
   const provider = requestProvider(modelProvider, requestFetch);
+  const auth = { credentials, authContext: OPENAI_CODEX_AUTH_CONTEXT };
+  const models: MutableModels = createModels(auth);
+  models.setProvider(provider);
+  const resolveAccess = async () => (await models.getAuth(OPENAI_CODEX_PROVIDER))?.auth.apiKey;
   const reasoning = new OpenAICodexReasoningUpdates();
   const capabilities = (model: string) => getOpenAICodexModelCapabilities(provider.getModels().find(entry => entry.id === model));
   const responses = new OpenAICodexResponseRuntime(
@@ -507,8 +484,21 @@ export function createOpenAICodexAdapter(
     requestFetch,
     {
       ...responseOptions,
-      usesResponsesLite: (_, model) => model.id !== OPENAI_CODEX_LUNA_RESERVE_MODEL && getOpenAICodexModelCapabilities(model).useResponsesLite,
+      usesResponsesLite: (_, model) => getOpenAICodexModelCapabilities(model).useResponsesLite,
       transformPayload: reasoning.transformPayload,
+      refreshWebSocketAuth: responseOptions.refreshWebSocketAuth ?? (async (access, account, signal) => {
+        const deadline = AbortSignal.timeout(15_000);
+        const refreshSignal = signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
+        const credential = await credentials.modify(OPENAI_CODEX_PROVIDER, async current => {
+          if (current?.type !== "oauth" || current.accountId !== account || current.access !== access) return undefined;
+          const refreshed = await refreshOpenAICodexCredential(current, refreshSignal, requestFetch);
+          if (refreshed.accountId !== account) throw new Error("OpenAI Codex account changed during credential refresh");
+          return refreshed;
+        });
+        return credential?.type === "oauth" && credential.accountId === account && credential.access !== access
+          ? credential.access
+          : undefined;
+      }),
     },
   );
   const unset = Symbol("unset context window");
@@ -558,16 +548,12 @@ export function createOpenAICodexAdapter(
     resolvedProfiles = new Map([[OPENAI_CODEX_PROVIDER, profile]]);
     return resolvedProfiles;
   };
-  const auth = { credentials, authContext: OPENAI_CODEX_AUTH_CONTEXT };
-  const models: MutableModels = createModels(auth);
-  models.setProvider(provider);
   let attachmentStore: AttachmentStore | undefined;
   let codexAttachmentStore: AttachmentStore | undefined;
   return new OpenAICodexAdapter(
     {
       profiles,
-      resolveApiKey: async () =>
-        (await models.getAuth(OPENAI_CODEX_PROVIDER))?.auth.apiKey,
+      resolveApiKey: resolveAccess,
       auth,
       resolveAttachments: () => {
         const resolved = resolveAttachments();
@@ -581,9 +567,14 @@ export function createOpenAICodexAdapter(
     },
     responses,
     reasoning,
-    model => model !== OPENAI_CODEX_LUNA_RESERVE_MODEL && capabilities(model).supportsReasoningEffortUpdates,
+    model => capabilities(model).supportsReasoningEffortUpdates,
     responseOptions.refreshCatalog,
     model => provider.getModels().some(entry => entry.id === model),
     visibleModelIds,
+    (model, sessionId) => {
+      const tier = (fastModeDefault?.() === true || fastMode?.isEnabled(sessionId) === true)
+        && capabilities(model).serviceTiers?.includes("priority") === true ? "priority" : undefined;
+      return { resolveAccess, ...(tier === undefined ? {} : { tier }) };
+    },
   );
 }

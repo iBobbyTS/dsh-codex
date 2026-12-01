@@ -44,14 +44,12 @@ describe("OpenAI Codex settings model catalog", () => {
     let selected = availableModels.map((model) => model.id);
     let contextWindow: number | null = null;
     let imageTools = {
-      modifyReadImage: true,
       shareImagegenWithOtherModels: true,
       imageGenerationModel: "gpt-image-2",
     };
     let fastModeDefault = false;
     let useCodexSearch = false;
     let reasoningSummary = "auto";
-    let automaticModelFallback = false;
     let authStatus = "signed-out";
     let proxy = { proxyMode: "off", proxyUrl: "" };
     const fetchMock = vi.fn(
@@ -86,7 +84,6 @@ describe("OpenAI Codex settings model catalog", () => {
           if (init?.method === "POST") reasoningSummary = JSON.parse(String(init.body)).reasoningSummary;
           return json({
             reasoningSummary,
-            useWebSocketContextReuse: false,
             useNativeCompaction: false,
           });
         }
@@ -105,16 +102,6 @@ describe("OpenAI Codex settings model catalog", () => {
               fastModeDefault = patch.fastModeDefault;
           }
           return json({ fastModeDefault });
-        }
-        if (path.endsWith("/model-fallback")) {
-          if (init?.method === "POST") {
-            const patch = JSON.parse(String(init.body)) as Partial<{
-              automaticModelFallback: boolean;
-            }>;
-            if (patch.automaticModelFallback !== undefined)
-              automaticModelFallback = patch.automaticModelFallback;
-          }
-          return json({ automaticModelFallback });
         }
         if (path.endsWith("/proxy")) {
           if (init?.method === "POST") {
@@ -275,25 +262,6 @@ describe("OpenAI Codex settings model catalog", () => {
     await waitFor(() => {
       expect(searchToggle.getAttribute("aria-checked")).toBe("false");
       expect(useCodexSearch).toBe(false);
-    });
-
-    const fallbackToggle = await screen.findByRole<HTMLButtonElement>(
-      "switch",
-      { name: en.automaticModelFallback }
-    );
-    expect(fallbackToggle.getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByText(en.automaticModelFallbackHint)).toBeDefined();
-    fireEvent.click(fallbackToggle);
-    await waitFor(() => {
-      expect(automaticModelFallback).toBe(true);
-      expect(fallbackToggle.getAttribute("aria-checked")).toBe("true");
-    });
-    const fallbackPost = fetchMock.mock.calls.find(
-      ([input, init]) =>
-        String(input).endsWith("/model-fallback") && init?.method === "POST"
-    );
-    expect(JSON.parse(String(fallbackPost?.[1]?.body))).toEqual({
-      automaticModelFallback: true,
     });
 
     fireEvent.change(capacity, { target: { value: "1.0001" } });

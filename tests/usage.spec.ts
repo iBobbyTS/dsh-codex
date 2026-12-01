@@ -80,15 +80,12 @@ function usageService(credentials: OpenAICodexCredentialStore, onAccountChanged?
   return new OpenAICodexService({
     credentials,
     ...onAccountChanged === undefined ? {} : { onAccountChanged },
-    modifyReadImage: true,
     shareImagegenWithOtherModels: true,
     imageGenerationModel: 'gpt-image-2',
     reasoningSummary: 'auto',
-    useWebSocketContextReuse: false,
     useNativeCompaction: false,
     contextWindow: null,
     fastModeDefault: false,
-    automaticModelFallback: false,
     proxyMode: 'off',
     proxyUrl: '',
     modelCatalog: [],
@@ -155,7 +152,7 @@ describe('OpenAI Codex in-band quota', () => {
       ])
       expect(merged.credits?.balance).toBe('42.5')
       expect(merged.individualLimit?.remaining).toBe('75')
-      expect(service.usageSnapshot()).toEqual(merged)
+      expect(await service.usage()).toEqual(merged)
       expect(fetchMock).toHaveBeenCalledOnce()
     } finally {
       unsubscribe()
@@ -164,6 +161,7 @@ describe('OpenAI Codex in-band quota', () => {
   })
 
   it('clears account snapshots and ignores observations from former accounts', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('usage offline')))
     const store = await authenticatedStore()
     const accountChanged = vi.fn()
     const service = usageService(store, accountChanged)
@@ -171,16 +169,16 @@ describe('OpenAI Codex in-band quota', () => {
     const unsubscribe = service.watchUsage(listener)
     try {
       await service.observeResponseHeaders(liveHeaders(45), 'account-1')
-      expect(service.usageSnapshot()?.rateLimits[0]?.windows[0]?.remainingPercent).toBe(55)
+      expect((await service.usage()).rateLimits[0]?.windows[0]?.remainingPercent).toBe(55)
       await store.modify(OPENAI_CODEX_PROVIDER, current => Promise.resolve({ ...current as OAuthCredential, accountId: 'account-2' }))
       service.accountChanged()
       expect(accountChanged).toHaveBeenCalledOnce()
-      expect(service.usageSnapshot()).toBeUndefined()
+      await expect(service.usage()).rejects.toThrow('usage offline')
       await service.observeResponseHeaders(liveHeaders(49), 'account-1')
-      expect(service.usageSnapshot()).toBeUndefined()
+      await expect(service.usage()).rejects.toThrow('usage offline')
       expect(listener).toHaveBeenCalledTimes(2)
       await service.observeResponseHeaders(liveHeaders(99), 'account-2')
-      expect(service.usageSnapshot()?.rateLimits[0]?.windows[0]?.remainingPercent).toBe(1)
+      expect((await service.usage()).rateLimits[0]?.windows[0]?.remainingPercent).toBe(1)
     } finally {
       unsubscribe()
       await service.dispose()
@@ -216,35 +214,7 @@ describe('OpenAI Codex usage', () => {
     })
   })
 
-  it('projects the official backend model fallback instructions without exposing banner copy', () => {
-    expect(parseOpenAICodexUsage({
-      rate_limit: {
-        primary_window: { used_percent: 100, limit_window_seconds: 18_000 },
-      },
-      rate_limit_upsell: {
-        banner_type: 'model_recovery',
-        blocked_model_slug: 'gpt-5.6-sol',
-        fallback_model_slugs: ['gpt-5.6-luna', 'gpt-5.6-terra'],
-        title: 'server-owned copy',
-      },
-    }).rateLimitUpsell).toEqual({
-      kind: 'model-recovery',
-      blockedModelSlug: 'gpt-5.6-sol',
-      fallbackModelSlugs: ['gpt-5.6-luna', 'gpt-5.6-terra'],
-    })
-  })
-
-  it('recognizes Luna Reserve without inventing a fallback list', () => {
-    expect(parseOpenAICodexUsage({
-      rate_limit_upsell: {
-        banner_type: 'luna_reserve',
-        presentation: 'dismissible',
-        title: 'server-owned copy',
-      },
-    }).rateLimitUpsell).toEqual({ kind: 'luna-reserve' })
-  })
-
-  it('ignores unsupported backend fallback shapes while retaining quota data', () => {
+  it('ignores backend model recovery instructions while retaining quota data', () => {
     const parsed = parseOpenAICodexUsage({
       rate_limit: {
         primary_window: { used_percent: 10, limit_window_seconds: 18_000 },
@@ -252,11 +222,12 @@ describe('OpenAI Codex usage', () => {
       rate_limit_upsell: {
         banner_type: 'model_recovery',
         blocked_model_slug: 'gpt-5.6-sol',
-        fallback_model_slugs: ['gpt-5.6-luna', 42],
+        fallback_model_slugs: ['gpt-5.6-luna'],
       },
     })
-    expect(parsed.rateLimits[0]?.windows[0]?.remainingPercent).toBe(90)
-    expect(parsed.rateLimitUpsell).toBeUndefined()
+    expect(parsed).toEqual({
+      rateLimits: [{ id: 'codex', name: 'Codex', windows: [{ remainingPercent: 90, windowSeconds: 18_000 }] }],
+    })
   })
 
   it('rejects percentages that would make a quota bar misleading', () => {

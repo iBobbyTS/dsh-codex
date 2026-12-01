@@ -94,7 +94,7 @@ export function parseOpenAICodexModels(document: unknown): readonly OpenAICodexM
     const entry = record(value);
     const id = entry?.["slug"];
     if (!entry || entry["visibility"] !== "list" ||
-      typeof id !== "string" || id === "gpt-reserve" ||
+      typeof id !== "string" ||
       !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) ||
       discovered.has(id)) continue;
     const modalities = entry["input_modalities"];
@@ -155,6 +155,7 @@ export class OpenAICodexModelCatalog {
     readonly models: readonly OpenAICodexModel[];
   } | undefined;
   private nextAttempt: { readonly key: string; readonly after: number } | undefined;
+  private modelsEtag: string | undefined;
   private pending: {
     readonly controller: AbortController;
     readonly result: Promise<readonly OpenAICodexModel[]>;
@@ -179,11 +180,16 @@ export class OpenAICodexModelCatalog {
     this.pending = undefined;
     this.remoteSnapshot = undefined;
     this.nextAttempt = undefined;
+    this.modelsEtag = undefined;
   }
 
   /** Refresh authenticated model discovery, reusing one in-flight request and the last valid snapshot. */
-  refresh(): Promise<readonly OpenAICodexModel[]> {
+  refresh(etag?: string): Promise<readonly OpenAICodexModel[]> {
     if (this.remote === undefined) return Promise.resolve(this.getModels());
+    if (etag !== undefined && etag !== this.modelsEtag) {
+      this.modelsEtag = etag;
+      this.nextAttempt = undefined;
+    }
     if (this.pending !== undefined) return this.pending.result;
     const controller = new AbortController();
     const result = this.refreshRemote(this.remote, controller.signal).finally(() => {

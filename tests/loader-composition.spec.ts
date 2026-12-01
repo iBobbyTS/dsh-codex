@@ -45,6 +45,10 @@ describe('OpenAI Codex real composition', () => {
       '  name: dsh-codex',
       '  config:',
       `    credentialFile: ${JSON.stringify(credentials.filename)}`,
+      // Older installations can still have these keys in their plugin config.
+      '    automaticModelFallback: true',
+      '    modifyReadImage: true',
+      '    useWebSocketContextReuse: false',
       '    modelContextWindows:',
       '      gpt-5.6-luna: 512000',
       '    models:',
